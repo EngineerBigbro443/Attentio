@@ -1,0 +1,55 @@
+# --- Secrets -------------------------------------------------------
+# Real Zoom Meeting SDK key/secret and the Gemini API key. The committed
+# template is zoom_app.env.example; the filled-in file never goes to git.
+zoom_app.env
+
+# --- Student data --------------------------------------------------
+# Per-student screenshots taken during a meeting. These are photographs
+# of people's faces in a classroom and must not leave the machine.
+captures/
+**/captures/
+
+# --- Runtime state written next to the exe --------------------------
+attentio_sessions.json
+attentio_sessions.json.bak
+attentio_app_settings.json
+attentio_log.txt
+attentio_report_*.html
+
+# --- Build output ---------------------------------------------------
+bin/
+obj/
+[Dd]ebug/
+[Rr]elease/
+*.user
+.vs/
+attentio_vision/target/
+
+# --- Trained model --------------------------------------------------
+# best_yolov8m_face_expr_resplit.onnx is tens of MB of weights. Ship it as
+# a GitHub Release asset (up to 2 GB per file, no LFS quota) and link it
+# from the README, or track it with Git LFS if you want it versioned.
+# Delete this line if you decide to commit it directly.
+*.onnx
+
+# --- Zoom Meeting SDK redistributables ------------------------------
+# ~320 MB of Zoom's own binaries. They are required to build and run, but
+# they are Zoom's to distribute, not ours, and committing them would make
+# this repo unclonable on a slow connection. README explains where to
+# download them and where to drop them.
+#
+# If your examiner needs a repo that builds with no extra downloads,
+# delete the three lines below and push them anyway - the repo goes to
+# roughly 330 MB, which GitHub accepts (no single file is over 100 MB).
+AttentioBot/native/
+AttentioBot/zoom_sdk_dotnet_wrap.dll
+*.pcm
+
+# --- Installer output -----------------------------------------------
+# A ~200 MB setup .exe. Attach it to a GitHub Release, do not commit it.
+installer/Output/
+
+# --- Bundled third-party driver installer ---------------------------
+# Someone else's driver - not ours to redistribute through this repo.
+installer/vendor/*
+!installer/vendor/README.txt

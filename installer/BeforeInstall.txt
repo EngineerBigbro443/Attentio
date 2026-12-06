@@ -1,0 +1,31 @@
+Attentio - before you install
+=============================
+
+Attentio joins a Zoom meeting as a silent participant, screenshots each
+student's video tile, and reports how engaged the class looks. It never
+identifies individual students: the evaluation log stores per-expression
+counts only, and the screenshots it takes are deleted every time the app
+closes and again every time it starts.
+
+Two things this installer cannot set up for you.
+
+1. A virtual display driver
+   Attentio parks the Zoom window on a second display so it does not flash
+   over whatever you are teaching from. Without one, Zoom will briefly
+   appear on your main monitor during each capture. Any virtual display
+   driver works - install it separately, then switch it on from Attentio's
+   Settings screen. A real second monitor or a dummy HDMI plug does the
+   same job.
+
+2. Your credentials
+   Attentio needs a Zoom Meeting SDK key and secret, and a Gemini API key.
+   These are not included - they are per-institution credentials and an
+   installer is something you hand to other people.
+
+   After installing, open the install folder, copy zoom_app.env.example to
+   zoom_app.env, and fill in the three values. Setup offers to open that
+   folder for you on the last page.
+
+Attentio asks for administrator rights when it starts. Windows only lets an
+administrator switch a display device on or off, which is how the virtual
+display is managed.

@@ -1,0 +1,113 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <UseWindowsForms>true</UseWindowsForms>
+    <RootNamespace>Attentio</RootNamespace>
+    <AssemblyName>Attentio</AssemblyName>
+    <Platforms>AnyCPU;x64</Platforms>
+    <!-- Taskbar/title-bar icon, built from the team's logo. MainForm also
+         loads this same file at runtime (Icon = new Icon(...)) so it shows
+         even before a full rebuild picks up this property. -->
+    <ApplicationIcon>attentio.ico</ApplicationIcon>
+    <!-- Declares the app DPI-aware; see app.manifest for why. -->
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Add this reference by hand in Visual Studio too if this file
+         doesn't pick it up automatically - point it at the
+         zoom_sdk_dotnet_wrap.dll you built from the x64 solution
+         (Release|x64 build of zoom_sdk_c_sharp_wrap.sln under the x64
+         folder of the extracted SDK). -->
+    <Reference Include="zoom_sdk_dotnet_wrap">
+      <HintPath>zoom_sdk_dotnet_wrap.dll</HintPath>
+    </Reference>
+    <!-- Framework assembly for JavaScriptSerializer (System.Web.Script.Serialization) -
+         used to parse the small flat JSON replies from attentio_vision.dll
+         without pulling in a new NuGet dependency like Newtonsoft.Json. -->
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
+
+  <!-- Copies every native DLL/exe/pcm from the native\ folder FLAT into
+       the build output (same folder as ZoomBotTest.exe) - the Zoom SDK
+       requires its sibling native modules to sit right next to the exe,
+       not in a subfolder, or Initialize() fails with
+       SDKERR_MODULE_LOAD_FAILED. The Link metadata strips the "native\"
+       path so each file lands at the output root instead of output\native\. -->
+  <ItemGroup>
+    <None Include="native\*.*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <Link>%(Filename)%(Extension)</Link>
+    </None>
+  </ItemGroup>
+
+  <!-- The vision/Gemini pipeline lives in the Rust crate next door and
+       is reached through [DllImport("attentio_vision.dll")] in
+       RustInterop.cs. Nothing was copying it into the output, so a fresh
+       clone built fine and then threw DllNotFoundException the moment
+       Capture ran. Build it with:
+
+           cd attentio_vision
+           cargo build -r        (i.e. the release profile)
+
+       and this picks the result up. Condition-guarded so the C# side
+       still builds (and the UI still runs on saved sessions) before the
+       Rust crate has ever been compiled. -->
+  <ItemGroup>
+    <None Include="..\attentio_vision\target\release\attentio_vision.dll"
+          Condition="Exists('..\attentio_vision\target\release\attentio_vision.dll')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <Link>attentio_vision.dll</Link>
+    </None>
+  </ItemGroup>
+
+  <!-- The YOLO weights the Rust pipeline loads. MainForm looks for
+       models\best_yolov8m_face_expr_resplit.onnx next to the exe and
+       refuses to run vision without it. Dropping the .onnx into
+       AttentioBot\models\ is enough; this copies it across. Not
+       condition-guarded per-file because the glob simply matches nothing
+       when the folder is empty. -->
+  <ItemGroup>
+    <None Include="models\*.onnx">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <Link>models\%(Filename)%(Extension)</Link>
+    </None>
+  </ItemGroup>
+
+  <!-- Logo PNG used by MainForm's header PictureBox - kept in its own
+       assets\ subfolder (unlike native\, this one does NOT get flattened,
+       since MainForm reads it back from "assets\attentio_logo.png"). -->
+  <ItemGroup>
+    <None Include="assets\*.*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
+  <!-- ApplicationIcon above embeds this in the exe, but MainForm also
+       loads it at runtime (new Icon(...)) to set the window icon, so it
+       needs to exist next to the exe too. -->
+  <ItemGroup>
+    <None Include="attentio.ico" Condition="Exists('attentio.ico')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
+  <!-- Template for the SDK key/secret file - copied to output so it's
+       right next to the exe, but only IF it still exists (Condition
+       guards this): once you've renamed/filled in your own zoom_app.env,
+       the .example file is gone and that's fine, the build shouldn't
+       fail over it. The REAL zoom_app.env (with actual values) should
+       never be committed to git. -->
+  <ItemGroup>
+    <None Include="zoom_app.env.example" Condition="Exists('zoom_app.env.example')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="zoom_app.env" Condition="Exists('zoom_app.env')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
+</Project>

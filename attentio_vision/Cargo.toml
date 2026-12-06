@@ -1,0 +1,35 @@
+[package]
+name = "attentio_vision"
+version = "0.1.0"
+edition = "2021"
+
+# Built as a C-ABI DLL so the C# (Attentio.exe) side can call into it via P/Invoke.
+[lib]
+name = "attentio_vision"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+# NOTE: deliberately NOT panic = "abort" here. The vision pipeline parses
+# untrusted/variable input (screenshots, model output) - a bug there should
+# surface as an error JSON via catch_unwind at the FFI boundary, not take
+# down the whole teacher-facing app with an abort().
+
+[dependencies]
+# Pure-Rust ONNX inference - no separate onnxruntime.dll to ship/find at
+# runtime, unlike the `ort` crate. Keeps attentio_vision.dll fully
+# self-contained, matching the crt-static zero-install goal.
+tract-onnx = "0.21"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Gemini classification: no official Rust SDK exists, so we call the REST
+# API directly. rustls-tls keeps this pure-Rust (no system OpenSSL/schannel
+# dependency to find at runtime on the teacher's machine) - same
+# zero-install philosophy as the crt-static CRT fix above. "blocking"
+# avoids pulling an async runtime into the rest of this otherwise
+# synchronous pipeline.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+base64 = "0.22"
