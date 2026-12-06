@@ -1,7 +1,15 @@
-# Attentio
+<p align="center">
+  <img src="docs/attentio-logo.png" alt="Attentio" width="110">
+</p>
 
-Attentio measures how engaged a class looks during an online lecture, without
-ever identifying a single student.
+<h1 align="center">Attentio</h1>
+
+<p align="center">
+  Measures how engaged a class looks during an online lecture,<br>
+  without ever identifying a single student.
+</p>
+
+---
 
 It joins a Zoom meeting as a silent participant, screenshots each student's
 video tile, finds the faces, and asks a vision model how engaged the room
