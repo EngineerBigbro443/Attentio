@@ -33,11 +33,14 @@ One capture cycle, start to finish:
    calls a "fake face", and composites every accepted crop into a single grid
    image. YOLO's job stops here: it detects and crops, it does not judge
    expressions.
-3. **Classify** (Gemini) — the grid goes to Gemini in one request, which
-   returns how many faces fall into each expression: focus, neutral, confused,
-   bored, sleepy, yawning, unclear.
-4. **Record** — those counts become one card on the dashboard and one row in
-   the evaluation log. The screenshots are not kept.
+3. **Classify** (Gemini) — the grid goes up in one request, with a prompt
+   stating the exact grid geometry and that only the first *N* tiles hold a
+   face. Gemini returns **one label per tile** — focus, neutral, confused,
+   bored, sleepy, yawning, or unclear — under a response schema that requires
+   exactly one object per tile, so tiles and results cannot drift out of step.
+4. **Record** — the per-tile labels are counted into a `label → count`
+   dictionary, which becomes one card on the dashboard and one row in the
+   evaluation log. The screenshots are not kept.
 
 The C# app owns the UI, Zoom, and the session log. The Rust library owns the
 vision pipeline and the Gemini call, and is reached through five `extern "C"`
