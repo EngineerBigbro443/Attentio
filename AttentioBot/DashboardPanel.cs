@@ -1,4 +1,4 @@
-// The real in-meeting dashboard: sidebar nav + a slide-card grid fed by
+﻿// The real in-meeting dashboard: sidebar nav + a slide-card grid fed by
 // actual Classify results + a click-to-expand detail panel. Matches
 // InMeeting.dc.html's structure. This is only ever shown once the teacher
 // has actually joined a meeting - the pre-join screen in MainForm.BuildUi()
@@ -20,7 +20,44 @@ namespace Attentio
         public DateTime CapturedAt;
         public Dictionary<string, int> Counts;
 
+        /// Which slide segment this capture belongs to - one span of the
+        /// lecture between the teacher pressing play and pressing pause.
+        /// 0 means it was taken outside a segment (a single manual capture).
+        public int SegmentId;
+
+        /// Per-student results for this capture. Empty on sessions saved
+        /// before attribution existed, which is why Counts is still the
+        /// thing the cards are drawn from rather than being recomputed
+        /// from this list.
+        public List<StudentObservation> Students = new List<StudentObservation>();
+
+        /// Set only on a board-level slide: every capture ("take") that
+        /// was taken while that slide was up, oldest first. A slide made
+        /// from a one-off manual capture holds just that one take.
+        public List<SlideRecord> Takes;
+
         public int Total => Counts == null ? 0 : Counts.Values.Sum();
+
+        /// Rebuilds a board-level slide's Counts and CapturedAt from its
+        /// takes, after a new take has been added to it.
+        public void Aggregate()
+        {
+            var totals = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            if (Takes != null)
+            {
+                foreach (var take in Takes)
+                {
+                    if (take.Counts == null) continue;
+                    foreach (var kv in take.Counts)
+                    {
+                        int existing;
+                        totals[kv.Key] = totals.TryGetValue(kv.Key, out existing) ? existing + kv.Value : kv.Value;
+                    }
+                }
+                if (Takes.Count > 0) CapturedAt = Takes.Max(t => t.CapturedAt);
+            }
+            Counts = totals;
+        }
 
         public KeyValuePair<string, int> Dominant
         {
@@ -63,13 +100,18 @@ namespace Attentio
             { "sleepy",   new EmotionStyle { Dot = Color.FromArgb(0x14, 0xB8, 0xA6), Bg = Color.FromArgb(0xF0, 0xFD, 0xFA), Text = Color.FromArgb(0x0F, 0x76, 0x6E) } },
             { "yawning",  new EmotionStyle { Dot = Color.FromArgb(0xF4, 0x3F, 0x5E), Bg = Color.FromArgb(0xFF, 0xF1, 0xF2), Text = Color.FromArgb(0xBE, 0x12, 0x3C) } },
             { "unclear",  new EmotionStyle { Dot = Color.FromArgb(0xD1, 0xD5, 0xDB), Bg = Color.FromArgb(0xFA, 0xFA, 0xFA), Text = Color.FromArgb(0x6B, 0x72, 0x80) } },
+            // Not one of the model's expression classes - this one comes
+            // from the Zoom SDK. Deliberately the only slate in the set,
+            // so a glance at a card separates "we could not read them"
+            // from "they were not on camera at all".
+            { "offcam",   new EmotionStyle { Dot = Color.FromArgb(0x64, 0x74, 0x8B), Bg = Color.FromArgb(0xF1, 0xF5, 0xF9), Text = Color.FromArgb(0x33, 0x41, 0x55) } },
         };
 
         /// The stacked-bar segment order from the same script block, so a
         /// card's bar always reads in the same left-to-right order rather
         /// than reshuffling per capture.
         public static readonly string[] Order =
-            { "focus", "neutral", "confused", "bored", "sleepy", "yawning", "unclear" };
+            { "focus", "neutral", "confused", "bored", "sleepy", "yawning", "unclear", "offcam" };
 
         private static readonly EmotionStyle Fallback = new EmotionStyle
         {
@@ -135,12 +177,16 @@ namespace Attentio
             { "sleepy", "Mengantuk" },
             { "yawning", "Menguap" },
             { "unclear", "Tidak jelas" },
+            { "offcam", "Kamera mati" },
         };
 
         public static string Label(string key)
         {
             string id;
-            return Loc.Indonesian && Bahasa.TryGetValue(key ?? "", out id) ? id : Capitalize(key);
+            if (Loc.Indonesian && Bahasa.TryGetValue(key ?? "", out id)) return id;
+            // The one key that isn't a readable word on its own.
+            if (string.Equals(key, "offcam", StringComparison.OrdinalIgnoreCase)) return "Off cam";
+            return Capitalize(key);
         }
 
         public static string Capitalize(string s) =>
@@ -797,7 +843,7 @@ namespace Attentio
             _lblSubline.Font = new Font("Segoe UI", 8f * s);
             _lblEyebrow.Font = new Font("Segoe UI", 8f * s, FontStyle.Bold);
             _lblEyebrow.Height = Px(20, s);
-            _lblEyebrow.Width = Px(420, s);
+            _lblEyebrow.Width = Px(560, s);
             _lblUpdated.Font = new Font("Segoe UI", 8f * s);
             _lblUpdated.Height = Px(20, s);
             _lblUpdated.Width = Px(220, s);
@@ -1171,6 +1217,8 @@ namespace Attentio
                         Id = snapshot.Id,
                         CapturedAt = snapshot.CapturedAt,
                         Counts = snapshot.Counts ?? new Dictionary<string, int>(),
+                        SegmentId = snapshot.SegmentId,
+                        Students = snapshot.Students ?? new List<StudentObservation>(),
                     });
                 }
             }
@@ -1195,6 +1243,9 @@ namespace Attentio
         }
 
         public int SlideCount => _grid.Controls.Count;
+
+        /// Every capture behind the cards, across all slides.
+        public int TakeCount => Slides.Sum(s => s.Takes == null ? 1 : s.Takes.Count);
 
         public IEnumerable<SlideRecord> Slides => _grid.Controls.OfType<SlideCard>().Select(c => c.Record);
 
@@ -1224,8 +1275,35 @@ namespace Attentio
             _grid.ResumeLayout();
         }
 
-        private void AddSlideCard(SlideRecord record)
+        /// Files a capture under its slide. Every capture taken inside one
+        /// play-to-pause segment is a take of the same slide, so they share
+        /// one card; a one-off manual capture (segment 0) is a slide of its
+        /// own.
+        private void AddSlideCard(SlideRecord take)
         {
+            if (take.SegmentId > 0)
+            {
+                var existing = _grid.Controls.OfType<SlideCard>()
+                    .FirstOrDefault(c => c.Record.SegmentId == take.SegmentId);
+                if (existing != null)
+                {
+                    existing.Record.Takes.Add(take);
+                    existing.Record.Aggregate();
+                    existing.Invalidate();
+                    // An open panel on this slide is showing stale takes.
+                    if (_detailRecord == existing.Record) ShowDetail(existing.Record, _detailOverall);
+                    return;
+                }
+            }
+
+            var record = new SlideRecord
+            {
+                Id = _grid.Controls.Count + 1,
+                SegmentId = take.SegmentId,
+                Takes = new List<SlideRecord> { take },
+            };
+            record.Aggregate();
+
             var card = new SlideCard(record)
             {
                 UiScale = _scale,
@@ -1233,7 +1311,7 @@ namespace Attentio
                 // counts up from each capture.
                 RelativeTime = _mode != DashboardMode.Historical,
             };
-            card.Picked += (s, e) => ShowDetail(record);
+            card.Picked += (s, e) => ShowDetail(record, false);
             _grid.Controls.Add(card);
             LayoutGrid();
         }
@@ -1266,9 +1344,9 @@ namespace Attentio
             string ago = secs < 2 ? Loc.T("just now", "baru saja") : secs + Loc.T("s ago", " dtk lalu");
             // No invented "18 of 24 captured" denominator - the app has no
             // roster, so it reports only what it actually has.
-            _lblEyebrow.Text = _mode == DashboardMode.Historical
-                ? Loc.T("EVALUATION  \u00b7  ", "EVALUASI  \u00b7  ") + SlideCount + Loc.T(" CAPTURE(S) SAVED", " TANGKAPAN TERSIMPAN")
-                : Loc.T("EVALUATION  \u00b7  ", "EVALUASI  \u00b7  ") + SlideCount + Loc.T(" CAPTURE(S)", " TANGKAPAN");
+            string counts = Loc.T("EVALUATION  \u00b7  ", "EVALUASI  \u00b7  ") + SlideCount
+                            + Loc.T(" SLIDE(S)  \u00b7  ", " SLIDE  \u00b7  ") + TakeCount + Loc.T(" TAKE(S)", " PENGAMBILAN");
+            _lblEyebrow.Text = _mode == DashboardMode.Historical ? counts + Loc.T(" SAVED", " TERSIMPAN") : counts;
             _lblUpdated.Text = _mode == DashboardMode.Historical ? "" : Loc.T("Updated ", "Diperbarui ") + ago;
 
             // Relative "12s ago" stamps on the cards go stale otherwise.
@@ -1278,13 +1356,31 @@ namespace Attentio
             }
         }
 
-        private void ShowDetail(SlideRecord record)
-        {
-            CloseDetail();
-            SetCardsDimmed(true);
+        /// The slide whose panel is open, and which of its two views is up.
+        private SlideRecord _detailRecord;
+        private bool _detailOverall;
 
-            int panelW = Px(340, _scale);
+        /// Opens (or re-renders) the panel for one slide. It opens on the
+        /// per-student view - every student, what each take labelled them -
+        /// with the old class-level donut one button away at the top.
+        private void ShowDetail(SlideRecord record, bool overall)
+        {
+            bool alreadyOpen = _detailPanel != null;
+            DisposeDetailPanel();
+            SetCardsDimmed(true);
+            _detailRecord = record;
+            _detailOverall = overall;
+
+            var takes = record.Takes ?? new List<SlideRecord> { record };
             int pad = Px(22, _scale);
+
+            // The student table grows a column per take; give it room, but
+            // never cover more than ~2/3 of the board.
+            int nameCol = Px(150, _scale);
+            int takeCol = Px(84, _scale);
+            int wanted = pad * 2 + nameCol + takes.Count * takeCol + Px(10, _scale);
+            int panelW = Math.Max(Px(360, _scale), Math.Min(wanted, (int)(Width * 0.66)));
+            if (overall) panelW = Px(340, _scale);
             int inner = panelW - pad * 2;
 
             _detailPanel = new Panel
@@ -1292,7 +1388,7 @@ namespace Attentio
                 Width = panelW,
                 Height = Height,
                 Top = 0,
-                Left = Width,            // slides in from off the right edge
+                Left = alreadyOpen ? Math.Max(0, Width - panelW) : Width,
                 BackColor = Theme.Surface,
             };
             _detailPanel.Paint += (s, e) =>
@@ -1301,13 +1397,9 @@ namespace Attentio
                     e.Graphics.DrawLine(pen, 0, 0, 0, _detailPanel.Height);
             };
 
-            var ranked = record.Counts.OrderByDescending(k => k.Value).ToList();
-            var dominantKv = record.Dominant;
-            int domPct = record.Total > 0 ? (int)Math.Round(dominantKv.Value * 100.0 / record.Total) : 0;
-
             var lblHeader = new Label
             {
-                Text = "Slide " + record.Id,
+                Text = "Slide " + record.Id.ToString("00"),
                 Left = pad, Top = Px(22, _scale), Width = inner - Px(34, _scale), Height = Px(24, _scale),
                 Font = new Font("Segoe UI", 10.5f, FontStyle.Bold),
                 ForeColor = Theme.Ink,
@@ -1325,21 +1417,243 @@ namespace Attentio
             };
             btnClose.Click += (s, e) => CloseDetail();
 
+            DateTime first = takes.Min(t => t.CapturedAt);
+            DateTime last = takes.Max(t => t.CapturedAt);
+            string when = first == last
+                ? first.ToString("HH:mm:ss")
+                : first.ToString("HH:mm") + " \u2013 " + last.ToString("HH:mm");
             var lblTime = new Label
             {
-                Text = Loc.T("Captured ", "Ditangkap ") + record.CapturedAt.ToString("HH:mm:ss")
-                       + "  \u00b7  " + record.Total + Loc.T(" students evaluated", " mahasiswa dievaluasi"),
+                Text = takes.Count + Loc.T(takes.Count == 1 ? " take" : " takes", " pengambilan")
+                       + "  \u00b7  " + when,
                 Left = pad, Top = Px(48, _scale), Width = inner, Height = Px(18, _scale),
                 Font = new Font("Segoe UI", 7.75f),
                 ForeColor = Theme.Muted,
             };
+
+            // The view switch sits at the top, under the title: the class
+            // summary is a button press away from the student list.
+            var btnToggle = new RoundedButton
+            {
+                Text = overall
+                    ? "\u2190  " + Loc.T("Per-student results", "Hasil per mahasiswa")
+                    : Loc.T("Overall evaluation", "Evaluasi keseluruhan") + "  \u2192",
+                Left = pad, Top = Px(74, _scale), Width = inner, Height = Px(36, _scale),
+                CornerRadius = Px(10, _scale),
+                DesignBackColor = overall ? Theme.Surface : Theme.Brand,
+                HoverBackColor = overall ? Theme.Hover : Theme.BrandHover,
+                BorderColor = overall ? Theme.BorderSoft : Color.Transparent,
+                BorderThickness = overall ? 1 : 0,
+                ForeColor = overall ? Theme.InkSoft : Color.White,
+                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+            };
+            // Rebuilding disposes this very button, so do it after its
+            // click has finished unwinding.
+            btnToggle.Click += (s, e) => BeginInvoke((Action)(() => ShowDetail(record, !overall)));
+
+            _detailPanel.Controls.Add(lblHeader);
+            _detailPanel.Controls.Add(btnClose);
+            _detailPanel.Controls.Add(lblTime);
+            _detailPanel.Controls.Add(btnToggle);
+
+            int bodyTop = btnToggle.Bottom + Px(16, _scale);
+            var body = new Panel
+            {
+                Left = pad, Top = bodyTop, Width = inner,
+                Height = Math.Max(Px(120, _scale), Height - bodyTop - Px(12, _scale)),
+                BackColor = Theme.Surface,
+            };
+            _detailPanel.Controls.Add(body);
+
+            if (overall) BuildOverallView(body, record);
+            else BuildStudentsView(body, takes, nameCol, takeCol);
+
+            Controls.Add(_detailPanel);
+            _detailPanel.BringToFront();
+            if (alreadyOpen) _detailPanel.Left = Math.Max(0, Width - panelW);
+            else StartDetailSlide(panelW);
+        }
+
+        /// One cell of the student table: what one take said about one
+        /// student.
+        private struct TakeCell
+        {
+            public string Key;    // palette key, drives the chip colour
+            public string Text;   // what the chip reads
+        }
+
+        private static TakeCell CellFor(StudentObservation o)
+        {
+            if (o == null) return new TakeCell { Key = "", Text = "\u2014" };          // not in the meeting then
+            if (o.CameraOff) return new TakeCell { Key = "offcam", Text = EmotionPalette.Label("offcam") };
+            if (o.NoFaceFound || string.IsNullOrEmpty(o.Label))
+                return new TakeCell { Key = "unclear", Text = Loc.T("No face", "Tak terdeteksi") };
+            return new TakeCell { Key = o.Label, Text = EmotionPalette.Label(o.Label) };
+        }
+
+        /// Students down the side, one column per take, each cell the label
+        /// that take predicted. Off-camera students read "Off cam".
+        private void BuildStudentsView(Panel body, List<SlideRecord> takes, int nameCol, int takeCol)
+        {
+            // Students keyed by display name rather than uid: Zoom hands out
+            // a new uid on every rejoin, and a student who dropped and came
+            // back is still one row to the teacher.
+            var order = new List<string>();
+            var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var cells = new Dictionary<string, StudentObservation[]>(StringComparer.OrdinalIgnoreCase);
+            for (int t = 0; t < takes.Count; t++)
+            {
+                if (takes[t].Students == null) continue;
+                foreach (var o in takes[t].Students)
+                {
+                    string name = string.IsNullOrWhiteSpace(o.Name) ? "user" + o.Uid : o.Name.Trim();
+                    if (!cells.ContainsKey(name))
+                    {
+                        cells[name] = new StudentObservation[takes.Count];
+                        names[name] = name;
+                        order.Add(name);
+                    }
+                    // Two tiles for one name in one take: keep the one that
+                    // actually got a label.
+                    var have = cells[name][t];
+                    if (have == null || (string.IsNullOrEmpty(have.Label) && !string.IsNullOrEmpty(o.Label)))
+                        cells[name][t] = o;
+                }
+            }
+
+            if (order.Count == 0)
+            {
+                body.Controls.Add(new Label
+                {
+                    Text = Loc.T("No per-student results for this slide. It was saved before Attentio kept track of who was who - open the overall evaluation instead.",
+                                 "Belum ada hasil per mahasiswa untuk slide ini. Slide ini tersimpan sebelum Attentio mencatat siapa yang mana - buka evaluasi keseluruhan."),
+                    Dock = DockStyle.Top, Height = Px(80, _scale),
+                    Font = new Font("Segoe UI", 8.5f),
+                    ForeColor = Theme.Muted,
+                });
+                return;
+            }
+
+            order.Sort(StringComparer.CurrentCultureIgnoreCase);
+
+            int headH = Px(26, _scale);
+            int rowH = Px(40, _scale);
+            int tableW = nameCol + takes.Count * takeCol;
+
+            var caption = new Label
+            {
+                Text = order.Count + Loc.T(order.Count == 1 ? " STUDENT" : " STUDENTS", " MAHASISWA"),
+                Left = 0, Top = 0, Width = body.Width, Height = Px(18, _scale),
+                Font = new Font("Segoe UI", 7.5f, FontStyle.Bold),
+                ForeColor = Theme.MutedStrong,
+            };
+            body.Controls.Add(caption);
+
+            // Scrolls both ways: down for a big class, across for a long
+            // slide with many takes.
+            var scroller = new Panel
+            {
+                Left = 0, Top = caption.Bottom + Px(6, _scale),
+                Width = body.Width, Height = body.Height - caption.Bottom - Px(6, _scale),
+                AutoScroll = true,
+                BackColor = Theme.Surface,
+            };
+            body.Controls.Add(scroller);
+
+            var table = new Panel
+            {
+                Left = 0, Top = 0,
+                Width = Math.Max(tableW, scroller.ClientSize.Width - Px(2, _scale)),
+                Height = headH + order.Count * rowH,
+                BackColor = Theme.Surface,
+            };
+            typeof(Panel).GetProperty("DoubleBuffered",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                ?.SetValue(table, true, null);
+
+            table.Paint += (s, e) =>
+            {
+                var g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var headFont = new Font("Segoe UI", 7.5f * _scale, FontStyle.Bold))
+                using (var nameFont = new Font("Segoe UI", 8.5f * _scale, FontStyle.Bold))
+                using (var chipFont = new Font("Segoe UI", 7.5f * _scale, FontStyle.Bold))
+                using (var chipFontSmall = new Font("Segoe UI", 6.5f * _scale, FontStyle.Bold))
+                using (var divider = new Pen(Theme.Divider))
+                {
+                    var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis;
+                    TextRenderer.DrawText(g, Loc.T("STUDENT", "MAHASISWA"), headFont,
+                        new Rectangle(0, 0, nameCol, headH), Theme.MutedStrong, flags | TextFormatFlags.Left);
+                    for (int t = 0; t < takes.Count; t++)
+                    {
+                        TextRenderer.DrawText(g, Loc.T("TAKE ", "AMBIL ") + (t + 1), headFont,
+                            new Rectangle(nameCol + t * takeCol, 0, takeCol, headH), Theme.MutedStrong,
+                            flags | TextFormatFlags.HorizontalCenter);
+                    }
+                    g.DrawLine(divider, 0, headH - 1, table.Width, headH - 1);
+
+                    for (int r = 0; r < order.Count; r++)
+                    {
+                        int y = headH + r * rowH;
+                        TextRenderer.DrawText(g, names[order[r]], nameFont,
+                            new Rectangle(0, y, nameCol - Px(8, _scale), rowH), Theme.Ink, flags | TextFormatFlags.Left);
+
+                        var row = cells[order[r]];
+                        for (int t = 0; t < takes.Count; t++)
+                        {
+                            var cell = CellFor(row[t]);
+                            var chip = new Rectangle(nameCol + t * takeCol + Px(4, _scale), y + Px(8, _scale),
+                                                     takeCol - Px(8, _scale), rowH - Px(16, _scale));
+                            if (cell.Key.Length == 0)
+                            {
+                                TextRenderer.DrawText(g, cell.Text, chipFont, chip, Theme.Faint,
+                                    flags | TextFormatFlags.HorizontalCenter);
+                                continue;
+                            }
+                            var style = EmotionPalette.Style(cell.Key);
+                            using (var path = UiPaint.RoundedRect(chip, chip.Height / 2))
+                            using (var bg = new SolidBrush(style.Bg))
+                                g.FillPath(bg, path);
+                            // A longer label ("Tak terdeteksi") steps down a
+                            // size rather than being cut off with an ellipsis.
+                            var font = TextRenderer.MeasureText(g, cell.Text, chipFont).Width > chip.Width - Px(6, _scale)
+                                ? chipFontSmall : chipFont;
+                            TextRenderer.DrawText(g, cell.Text, font, chip, style.Text,
+                                flags | TextFormatFlags.HorizontalCenter);
+                        }
+                        if (r < order.Count - 1)
+                            g.DrawLine(divider, 0, y + rowH - 1, table.Width, y + rowH - 1);
+                    }
+                }
+            };
+            scroller.Controls.Add(table);
+        }
+
+        /// The class-level summary for the whole slide: donut, breakdown
+        /// and trend, summed over every take.
+        private void BuildOverallView(Panel body, SlideRecord record)
+        {
+            int inner = body.Width;
+            var ranked = record.Counts.OrderByDescending(k => k.Value).ToList();
+            var dominantKv = record.Dominant;
+            int domPct = record.Total > 0 ? (int)Math.Round(dominantKv.Value * 100.0 / record.Total) : 0;
+
+            var lblCount = new Label
+            {
+                Text = record.Total + Loc.T(" observations across all takes", " observasi dari semua pengambilan"),
+                Left = 0, Top = 0, Width = inner, Height = Px(18, _scale),
+                Font = new Font("Segoe UI", 7.75f),
+                ForeColor = Theme.Muted,
+                TextAlign = ContentAlignment.MiddleCenter,
+            };
+            body.Controls.Add(lblCount);
 
             // Donut, matching SlideDetail.dc.html's conic ring - GDI+ has no
             // conic gradient, so it's drawn as pie slices with a hole.
             int donutSize = Px(148, _scale);
             var donut = new Panel
             {
-                Left = pad + (inner - donutSize) / 2, Top = Px(76, _scale),
+                Left = (inner - donutSize) / 2, Top = Px(26, _scale),
                 Width = donutSize, Height = donutSize,
             };
             donut.Paint += (s, e) =>
@@ -1380,32 +1694,22 @@ namespace Attentio
                         Theme.Muted, TextFormatFlags.HorizontalCenter);
                 }
             };
-
-            _detailPanel.Controls.Add(lblHeader);
-            _detailPanel.Controls.Add(btnClose);
-            _detailPanel.Controls.Add(lblTime);
-            _detailPanel.Controls.Add(donut);
+            body.Controls.Add(donut);
 
             // --- Breakdown rows, each tinted with its own class colour,
-            // scrolling if the list runs long (the design caps this list
-            // and scrolls it rather than stretching the panel).
+            // scrolling if the list runs long.
             int rowsTop = donut.Top + donutSize + Px(16, _scale);
             int rowH = Px(34, _scale);
             int rowGap = Px(6, _scale);
-
-            // Size the list to its contents instead of stretching it to the
-            // bottom of the panel: stretching left a tall gap between the
-            // percentages and the trend block, which ended up stranded down
-            // by the footer. Still scrolls if the labels outgrow the room.
             int rowsContentH = Math.Max(0, ranked.Count * (rowH + rowGap) - rowGap);
             int trendBlockH = Px(96, _scale);
-            int footerBlockH = Px(74, _scale);
-            int rowsRoom = Math.Max(Px(80, _scale), Height - rowsTop - trendBlockH - footerBlockH);
+            int footerBlockH = Px(64, _scale);
+            int rowsRoom = Math.Max(Px(80, _scale), body.Height - rowsTop - trendBlockH - footerBlockH);
             int rowsH = Math.Min(rowsContentH, rowsRoom);
 
             var rowsHost = new Panel
             {
-                Left = pad, Top = rowsTop, Width = inner, Height = rowsH,
+                Left = 0, Top = rowsTop, Width = inner, Height = rowsH,
                 BackColor = Theme.Surface,
                 AutoScroll = rowsContentH > rowsRoom,
             };
@@ -1448,17 +1752,17 @@ namespace Attentio
                 rowsHost.Controls.Add(row);
                 y += rowH + rowGap;
             }
-            _detailPanel.Controls.Add(rowsHost);
+            body.Controls.Add(rowsHost);
 
             // --- Real trend: this slide's dominant class across up to the
-            // last four actual captures, not the mockup's demo bars.
+            // last four slides, not the mockup's demo bars.
             var recent = Slides.Where(s => s.Id <= record.Id).OrderByDescending(s => s.Id).Take(4).Reverse().ToList();
             int trendTop = rowsTop + rowsH + Px(18, _scale);
 
             var lblTrendLabel = new Label
             {
                 Text = Loc.T("TREND  \u00b7  ", "TREN  \u00b7  ") + EmotionPalette.Label(dominantKv.Key).ToUpperInvariant(),
-                Left = pad, Top = trendTop, Width = inner, Height = Px(16, _scale),
+                Left = 0, Top = trendTop, Width = inner, Height = Px(16, _scale),
                 Font = new Font("Segoe UI", 7.5f, FontStyle.Bold),
                 ForeColor = Theme.MutedStrong,
             };
@@ -1466,7 +1770,7 @@ namespace Attentio
             int barsH = Px(48, _scale);
             var trendPanel = new Panel
             {
-                Left = pad, Top = trendTop + Px(20, _scale), Width = inner, Height = barsH,
+                Left = 0, Top = trendTop + Px(20, _scale), Width = inner, Height = barsH,
                 BackColor = Theme.Surface,
             };
             trendPanel.Paint += (s, e) =>
@@ -1476,7 +1780,7 @@ namespace Attentio
                 if (recent.Count == 0) return;
                 int n = recent.Count;
                 int gap = Px(5, _scale);
-                // Never let a lone capture stretch into one giant slab.
+                // Never let a lone slide stretch into one giant slab.
                 int barW = Math.Min(Px(72, _scale), (trendPanel.Width - gap * (n - 1)) / n);
                 int x = 0;
                 for (int i = 0; i < n; i++)
@@ -1500,10 +1804,10 @@ namespace Attentio
             {
                 Text = recent.Count > 1
                     ? EmotionPalette.Label(dominantKv.Key) + Loc.T(" across the last ", " di ") + recent.Count
-                        + Loc.T(" captures", " tangkapan terakhir")
-                    : Loc.T("Only one capture so far this session",
-                            "Baru satu tangkapan di sesi ini"),
-                Left = pad, Top = trendTop + Px(20, _scale) + barsH + Px(6, _scale),
+                        + Loc.T(" slides", " slide terakhir")
+                    : Loc.T("Only one slide so far this session",
+                            "Baru satu slide di sesi ini"),
+                Left = 0, Top = trendTop + Px(20, _scale) + barsH + Px(6, _scale),
                 Width = inner, Height = Px(18, _scale),
                 Font = new Font("Segoe UI", 7.5f),
                 ForeColor = Theme.Muted,
@@ -1512,9 +1816,7 @@ namespace Attentio
             var btnAll = new RoundedButton
             {
                 Text = Loc.T("View all slides", "Lihat semua slide"),
-                // Follows the trend caption rather than sitting pinned to
-                // the bottom of the panel.
-                Left = pad, Top = lblTrendCaption.Top + lblTrendCaption.Height + Px(16, _scale),
+                Left = 0, Top = lblTrendCaption.Top + lblTrendCaption.Height + Px(16, _scale),
                 Width = inner, Height = Px(40, _scale),
                 CornerRadius = Px(10, _scale),
                 DesignBackColor = Theme.Surface,
@@ -1526,14 +1828,10 @@ namespace Attentio
             };
             btnAll.Click += (s, e) => CloseDetail();
 
-            _detailPanel.Controls.Add(lblTrendLabel);
-            _detailPanel.Controls.Add(trendPanel);
-            _detailPanel.Controls.Add(lblTrendCaption);
-            _detailPanel.Controls.Add(btnAll);
-
-            Controls.Add(_detailPanel);
-            _detailPanel.BringToFront();
-            StartDetailSlide(panelW);
+            body.Controls.Add(lblTrendLabel);
+            body.Controls.Add(trendPanel);
+            body.Controls.Add(lblTrendCaption);
+            body.Controls.Add(btnAll);
         }
 
         /// Slides the panel in from the right edge, the way the mockup's
@@ -1581,12 +1879,21 @@ namespace Attentio
             }
         }
 
-        private void CloseDetail()
+        /// Tears down the panel's controls without the rest of closing -
+        /// used when the panel is rebuilt in place (view switch, new take).
+        private void DisposeDetailPanel()
         {
-            bool wasOpen = _detailPanel != null;
             StopDetailSlide();
             _detailPanel?.Dispose();
             _detailPanel = null;
+        }
+
+        private void CloseDetail()
+        {
+            bool wasOpen = _detailPanel != null;
+            DisposeDetailPanel();
+            _detailRecord = null;
+            _detailOverall = false;
             if (!wasOpen) return;
 
             SetCardsDimmed(false);

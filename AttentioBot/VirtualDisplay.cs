@@ -1,4 +1,4 @@
-// Enabling / disabling the Virtual Display Driver from inside Attentio,
+﻿// Enabling / disabling the Virtual Display Driver from inside Attentio,
 // instead of making the teacher open Device Manager or VDD Control.
 //
 // The project uses github.com/VirtualDrivers/Virtual-Display-Driver (see
@@ -18,7 +18,9 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using System.Web.Script.Serialization;
@@ -50,6 +52,160 @@ namespace Attentio
 
     internal static class VirtualDisplay
     {
+        // --- Display mode -------------------------------------------------
+        // Two different things get called "the virtual display's
+        // resolution", and only the second one is settable from here:
+        //
+        //   * Which modes the virtual monitor ADVERTISES. That comes from
+        //     the driver's own vdd_settings.xml (C:\VirtualDisplayDriver\),
+        //     and changing it needs the device restarted - which
+        //     SetEnabled below already does, off then on.
+        //   * Which of those modes Windows is CURRENTLY USING. That is
+        //     ChangeDisplaySettingsEx, at runtime, no restart.
+        //
+        // Attentio cares because it parks the Zoom window on this display
+        // and screenshots it: at 800x600 every student tile is small, and
+        // the detector gets a worse image than it needs.
+
+        private const int ENUM_CURRENT_SETTINGS = -1;
+        private const int DM_PELSWIDTH = 0x00080000;
+        private const int DM_PELSHEIGHT = 0x00100000;
+        private const int DM_DISPLAYFREQUENCY = 0x00400000;
+        private const int CDS_UPDATEREGISTRY = 0x00000001;
+        private const int CDS_TEST = 0x00000002;
+        private const int DISP_CHANGE_SUCCESSFUL = 0;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct DEVMODE
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+            public short dmSpecVersion;
+            public short dmDriverVersion;
+            public short dmSize;
+            public short dmDriverExtra;
+            public int dmFields;
+            public int dmPositionX;
+            public int dmPositionY;
+            public int dmDisplayOrientation;
+            public int dmDisplayFixedOutput;
+            public short dmColor;
+            public short dmDuplex;
+            public short dmYResolution;
+            public short dmTTOption;
+            public short dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+            public short dmLogPixels;
+            public int dmBitsPerPel;
+            public int dmPelsWidth;
+            public int dmPelsHeight;
+            public int dmDisplayFlags;
+            public int dmDisplayFrequency;
+            public int dmICMMethod;
+            public int dmICMIntent;
+            public int dmMediaType;
+            public int dmDitherType;
+            public int dmReserved1;
+            public int dmReserved2;
+            public int dmPanningWidth;
+            public int dmPanningHeight;
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool EnumDisplaySettings(string deviceName, int modeNum, ref DEVMODE devMode);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int ChangeDisplaySettingsEx(
+            string deviceName, ref DEVMODE devMode, IntPtr hwnd, int flags, IntPtr lParam);
+
+        private static DEVMODE NewDevMode()
+        {
+            var mode = new DEVMODE();
+            mode.dmDeviceName = new string('\0', 32);
+            mode.dmFormName = new string('\0', 32);
+            mode.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+            return mode;
+        }
+
+        /// The mode a display is in right now, or null if it can't be read.
+        public static Size? CurrentResolution(string gdiDeviceName)
+        {
+            var mode = NewDevMode();
+            if (!EnumDisplaySettings(gdiDeviceName, ENUM_CURRENT_SETTINGS, ref mode)) return null;
+            return new Size(mode.dmPelsWidth, mode.dmPelsHeight);
+        }
+
+        /// Puts a display into width x height, picking the highest refresh
+        /// rate that mode is offered at. Returns true if the display ends
+        /// up at that size - including when it was already there, which is
+        /// the usual case and costs one API call.
+        ///
+        /// gdiDeviceName is the GDI name (\\.\DISPLAY2), i.e.
+        /// Screen.DeviceName - not the PnP instance id used elsewhere in
+        /// this class.
+        public static bool TrySetResolution(string gdiDeviceName, int width, int height, out string error)
+        {
+            error = null;
+            if (string.IsNullOrEmpty(gdiDeviceName)) { error = "No display name."; return false; }
+
+            try
+            {
+                var current = NewDevMode();
+                if (!EnumDisplaySettings(gdiDeviceName, ENUM_CURRENT_SETTINGS, ref current))
+                {
+                    error = "Couldn't read the display's current mode.";
+                    return false;
+                }
+                if (current.dmPelsWidth == width && current.dmPelsHeight == height) return true;
+
+                // Only offer the driver a mode it actually advertises -
+                // ChangeDisplaySettingsEx will take an unsupported one and
+                // fail in less obvious ways.
+                int bestRefresh = -1;
+                var candidate = NewDevMode();
+                for (int i = 0; EnumDisplaySettings(gdiDeviceName, i, ref candidate); i++)
+                {
+                    if (candidate.dmPelsWidth != width || candidate.dmPelsHeight != height) continue;
+                    if (candidate.dmDisplayFrequency > bestRefresh) bestRefresh = candidate.dmDisplayFrequency;
+                    candidate = NewDevMode();
+                }
+                if (bestRefresh < 0)
+                {
+                    error = string.Format(
+                        "This display doesn't offer {0}x{1}. For the Virtual Display Driver, add it to " +
+                        "vdd_settings.xml (C:\\VirtualDisplayDriver\\) and switch the device off and on again.",
+                        width, height);
+                    return false;
+                }
+
+                var target = NewDevMode();
+                target.dmPelsWidth = width;
+                target.dmPelsHeight = height;
+                target.dmDisplayFrequency = bestRefresh;
+                target.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+
+                int test = ChangeDisplaySettingsEx(gdiDeviceName, ref target, IntPtr.Zero, CDS_TEST, IntPtr.Zero);
+                if (test != DISP_CHANGE_SUCCESSFUL)
+                {
+                    error = "The display refused that mode (code " + test + ").";
+                    return false;
+                }
+
+                int applied = ChangeDisplaySettingsEx(
+                    gdiDeviceName, ref target, IntPtr.Zero, CDS_UPDATEREGISTRY, IntPtr.Zero);
+                if (applied != DISP_CHANGE_SUCCESSFUL)
+                {
+                    error = "Couldn't apply that mode (code " + applied + ").";
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
         /// Names/IDs used by the common virtual display drivers. The picker
         /// filters on these so a real adapter is never on offer.
         private static readonly string[] Signatures =

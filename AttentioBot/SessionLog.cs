@@ -1,4 +1,4 @@
-// Real, persisted evaluation sessions - the data behind the Evaluation
+﻿// Real, persisted evaluation sessions - the data behind the Evaluation
 // Log screen (EvaluationLog.dc.html). The mockup shows four hard-coded
 // example rows ("Period 3 - Algebra II" and friends); none of that is
 // invented here. A row only exists once an actual meeting with at least
@@ -21,6 +21,15 @@ namespace Attentio
         public int Id { get; set; }
         public DateTime CapturedAt { get; set; }
         public Dictionary<string, int> Counts { get; set; } = new Dictionary<string, int>();
+
+        /// The slide segment this capture was taken in; 0 for a one-off
+        /// manual capture. Sessions saved before segments existed read back
+        /// as 0, which is exactly right for them.
+        public int SegmentId { get; set; }
+
+        /// Per-student results, empty on sessions saved before
+        /// attribution existed.
+        public List<StudentObservation> Students { get; set; } = new List<StudentObservation>();
 
         public int Total()
         {

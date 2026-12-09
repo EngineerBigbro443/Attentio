@@ -1,4 +1,4 @@
-// Teacher-editable app preferences, persisted as plain JSON next to the
+﻿// Teacher-editable app preferences, persisted as plain JSON next to the
 // exe. Kept deliberately separate from Settings.cs, which only reads the
 // IT-provisioned zoom_app.env credentials (SDK key/secret, Gemini key) -
 // this file is for the handful of things a teacher can actually change
@@ -15,6 +15,13 @@ namespace Attentio
         public bool NotificationSoundEnabled { get; set; } = true;
         public bool ThemeIsDark { get; set; } = false;
         public bool LanguageIsIndonesian { get; set; } = false;
+
+        /// Minutes between automatic captures while a slide segment is
+        /// running. The teacher arms a segment from the overlay and the app
+        /// samples the room on this interval until she ends it. Clamped on
+        /// use, not here - a hand-edited JSON of 0 would otherwise spin the
+        /// pipeline continuously.
+        public int CaptureIntervalMinutes { get; set; } = 5;
 
         /// Turn the virtual display on when Attentio opens and off when it
         /// closes. Off by default - toggling a device needs administrator
@@ -52,6 +59,7 @@ namespace Attentio
                 LanguageIsIndonesian = LanguageIsIndonesian,
                 AutoManageVirtualDisplay = AutoManageVirtualDisplay,
                 VirtualDisplayInstanceId = VirtualDisplayInstanceId,
+                CaptureIntervalMinutes = CaptureIntervalMinutes,
             };
         }
 

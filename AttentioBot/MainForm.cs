@@ -1,4 +1,4 @@
-// Simplest-possible teacher-facing shell: type a meeting ID + passcode,
+﻿// Simplest-possible teacher-facing shell: type a meeting ID + passcode,
 // click Join. The app authenticates to the Zoom SDK on startup (generating
 // its own JWT - no separate script, no pasted token) and only joins an
 // actual meeting once the teacher clicks the button.
@@ -133,6 +133,60 @@ namespace Attentio
         /// want opposite things: the log, or a way back in.
         private bool _leavingDeliberately;
         private CaptureOverlayForm _overlay;
+
+        // --- Slide segments ------------------------------------------
+        // A segment is one span of the lecture between the teacher
+        // pressing play and pressing pause - in practice, one slide. The
+        // app samples the room on an interval inside it, and the segment
+        // (not the whole lecture) is the unit an attention percentage is
+        // computed over: "they drifted during slide 4" is something a
+        // teacher can act on, a single figure for ninety minutes is not.
+        private System.Windows.Forms.Timer _segmentTimer;
+        private int _segmentId;
+        private bool _segmentRunning;
+        private DateTime _segmentStartedAt;
+
+        /// Guards against a slow cycle still running when the next tick
+        /// arrives. Gemini can take several seconds and the interval is
+        /// minutes, but a stalled network must never stack two pipelines
+        /// on the same capture folder.
+        private bool _captureInFlight;
+
+        /// uid -> display name, as Zoom reported it at the last capture.
+        /// Held here rather than written into the capture filenames: the
+        /// screenshots are the sensitive artefact, and a numeric uid is a
+        /// far better thing to have sitting in that folder than a real
+        /// student's name. Names are resolved for display only.
+        private readonly Dictionary<uint, string> _captureNames = new Dictionary<uint, string>();
+
+        /// Students whose camera was off at the last capture, straight
+        /// from the SDK. This is not inferred from the image - a face the
+        /// detector misses in a dark room is a different thing from a
+        /// camera that is switched off, and they are kept apart.
+        private readonly List<uint> _offCamUids = new List<uint>();
+
+        /// Face crops from the last vision run, in composite-grid order:
+        /// crop_paths[i] is tile i+1, which is the tile gemini.rs labels
+        /// as tile_index i+1. This is the whole of the uid -> label
+        /// mapping; it was always being returned, just never read.
+        private List<string> _lastCropPaths = new List<string>();
+
+        /// uid -> a 32x32 greyscale thumbnail of that student's last face
+        /// crop. Thumbnails, not the crops themselves: a kilobyte each,
+        /// it survives the capture purge without keeping an image of
+        /// anyone, and at that size a one or two pixel wobble in the
+        /// detector's box barely moves the numbers.
+        private readonly Dictionary<uint, byte[]> _signatures = new Dictionary<uint, byte[]>();
+
+        /// uid -> how many consecutive captures have come back
+        /// near-identical for that student.
+        private readonly Dictionary<uint, int> _staticStreak = new Dictionary<uint, int>();
+
+        /// True while a capture is running unattended. Modal dialogs are
+        /// suppressed for the duration: a MessageBox from a background
+        /// timer would sit on the teacher's screen mid-lecture with nobody
+        /// expecting it, and block every later capture behind it.
+        private bool _autoMode;
         // Promoted to fields (rather than BuildUi()-local vars) purely so
         // ApplyPaletteAndLanguage() can restyle/retext them later without
         // re-running BuildUi() itself - a full rebuild would also wipe the
@@ -825,6 +879,8 @@ namespace Attentio
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+            _segmentRunning = false;
+            if (_segmentTimer != null) { _segmentTimer.Stop(); _segmentTimer.Dispose(); _segmentTimer = null; }
             PurgeCaptureFolders();
             base.OnFormClosed(e);
         }
@@ -1106,7 +1162,11 @@ namespace Attentio
                 _activeSession.DurationSeconds = (int)Math.Max(0, (DateTime.Now - _meetingStartedAt).TotalSeconds);
             }
             _activeSession.Slides = _slides
-                .Select(s => new SlideSnapshot { Id = s.Id, CapturedAt = s.CapturedAt, Counts = s.Counts })
+                .Select(s => new SlideSnapshot
+                {
+                    Id = s.Id, CapturedAt = s.CapturedAt, Counts = s.Counts,
+                    SegmentId = s.SegmentId, Students = s.Students,
+                })
                 .ToList();
             SessionLog.Upsert(_activeSession);
 
@@ -1239,6 +1299,11 @@ namespace Attentio
                 if (_dashboard.Mode == DashboardMode.Disconnected) return;
 
                 _elapsedTimer?.Stop();
+
+                // A live segment is cut off, not finished - stop sampling
+                // before anything else, and don't summarise a span that
+                // was interrupted rather than completed.
+                StopSegment(false);
 
                 bool dropped = !_leavingDeliberately && wasInMeeting && _slides.Count > 0;
 
@@ -1398,6 +1463,8 @@ namespace Attentio
                                 Id = snapshot.Id,
                                 CapturedAt = snapshot.CapturedAt,
                                 Counts = snapshot.Counts ?? new Dictionary<string, int>(),
+                                SegmentId = snapshot.SegmentId,
+                                Students = snapshot.Students ?? new List<StudentObservation>(),
                             });
                         }
                     }
@@ -1411,28 +1478,263 @@ namespace Attentio
             if (_overlay == null)
             {
                 _overlay = new CaptureOverlayForm();
-                _overlay.PlayClicked += Overlay_PlayClicked;
+                _overlay.SegmentStarted += Overlay_SegmentStarted;
+                _overlay.SegmentEnded += Overlay_SegmentEnded;
                 _overlay.RestoreRequested += Overlay_RestoreRequested;
-                _overlay.FormClosed += (s, e2) => _overlay = null;
+                // Tear the segment down directly rather than through
+                // StopSegment: that calls back into the overlay, and this
+                // runs while the overlay is already closing.
+                _overlay.FormClosed += (s, e2) =>
+                {
+                    _segmentRunning = false;
+                    if (_segmentTimer != null) _segmentTimer.Stop();
+                    _overlay = null;
+                };
             }
+            if (_segmentTimer == null)
+            {
+                _segmentTimer = new System.Windows.Forms.Timer();
+                _segmentTimer.Tick += (sender2, args) => RunSegmentCapture();
+            }
+            // A replayed session already holds captures from earlier
+            // segments; carry on numbering past them rather than reusing
+            // an id and merging two different slides into one evaluation.
+            if (_slides.Count > 0) _segmentId = Math.Max(_segmentId, _slides.Max(x => x.SegmentId));
             _overlay.Show();
             Hide();
         }
 
-        private void Overlay_PlayClicked(object sender, EventArgs e)
+        // --- Slide segments ----------------------------------------------
+
+        /// Which of the seven labels counts toward "focused" in the
+        /// segment summary, and which is excluded from the denominator
+        /// entirely. Kept here as one definition rather than spread
+        /// through the arithmetic: it is a pedagogical choice, not a
+        /// technical one, and it is the first thing anyone will question.
+        private const string FocusLabel = "focus";
+
+        /// Not one of attentio_vision's seven expression classes: it comes
+        /// from the SDK, not the model, and it means the student's camera
+        /// was switched off. Kept in the same counts dictionary so it
+        /// shows on the same card, but excluded from the focus
+        /// denominator - a camera that is off is an absence of evidence,
+        /// not evidence of inattention.
+        private const string OffCamLabel = "offcam";
+        private const string UncountableLabel = "unclear";
+
+        /// Labels that carry no judgement about attention and so cannot
+        /// sit in the denominator of a focus percentage.
+        private static readonly string[] NotCountedTowardFocus = { UncountableLabel, OffCamLabel };
+
+        /// Below this many samples a percentage is not a measurement, it
+        /// is one observation wearing a percent sign.
+        private const int MinSamplesForPercentage = 2;
+
+        /// Mean absolute difference, 0-255, below which two successive
+        /// crops of the same student count as the same picture.
+        ///
+        /// Not zero. Exactly identical pixels almost never happen even
+        /// for a genuinely frozen frame: the video is re-encoded every
+        /// time, so compression noise alone moves a few levels. A real
+        /// person, even sitting still, moves far more than this - and
+        /// the detector's own box jitters around them, which shifts the
+        /// crop and pushes the number up further. A frozen image gets a
+        /// steady box and therefore a near-identical crop, so the box
+        /// jitter helps rather than hurts.
+        ///
+        /// Needs tuning against real captures; this is a starting point.
+        private const double StaticPixelThreshold = 1.5;
+
+        /// How many consecutive near-identical comparisons before the
+        /// student is flagged. Two comparisons means three captures,
+        /// which at a five-minute interval is a quarter of an hour of
+        /// not moving.
+        private const int StaticStreakForFlag = 2;
+
+        /// Edge of the square greyscale thumbnail compared between
+        /// captures.
+        private const int SignatureSize = 32;
+
+        private void Overlay_SegmentStarted(object sender, EventArgs e)
         {
-            // Both Capture and Run Vision run synchronously on this (the
-            // UI) thread already - only Classify is a real network call,
-            // so only it needs the async completion callback.
-            CapturePerStudent();
-            if (DoRunVision())
+            if (_segmentRunning || _segmentTimer == null) return;
+            _segmentRunning = true;
+            _segmentId++;
+            _segmentStartedAt = DateTime.Now;
+            // Comparisons only mean something within one continuous span
+            // of sampling; across a gap between slides they would be
+            // comparing pictures taken minutes apart for no reason.
+            _signatures.Clear();
+            _staticStreak.Clear();
+
+            int minutes = _appSettings != null ? _appSettings.CaptureIntervalMinutes : 5;
+            if (minutes < 1) minutes = 1;      // a hand-edited 0 would spin the pipeline continuously
+            if (minutes > 60) minutes = 60;
+            _segmentTimer.Interval = minutes * 60 * 1000;
+
+            TerminalLog($"Segment {_segmentId} started - sampling every {minutes} minute(s).");
+            SetStatus(T($"Segment {_segmentId} running.", $"Segmen {_segmentId} berjalan."));
+
+            // Sample straight away rather than making the teacher wait out
+            // the first interval: it confirms the thing is working, and it
+            // means even a two-minute slide produces one observation.
+            RunSegmentCapture();
+        }
+
+        private void Overlay_SegmentEnded(object sender, EventArgs e)
+        {
+            StopSegment(true);
+        }
+
+        /// Ends a running segment. evaluate is false when the segment is
+        /// being torn down rather than finished by the teacher - a Zoom
+        /// drop, or the overlay closing - where a summary would be
+        /// reporting on a span that was cut off rather than completed.
+        private void StopSegment(bool evaluate)
+        {
+            if (!_segmentRunning) return;
+            _segmentRunning = false;
+            _segmentTimer?.Stop();
+            if (_overlay != null && !_overlay.IsDisposed) _overlay.SetRunning(false);
+            if (evaluate) EvaluateSegment(_segmentId);
+            else TerminalLog($"Segment {_segmentId} interrupted - captures kept, no summary.");
+        }
+
+        /// One capture inside a running segment.
+        ///
+        /// The interval is measured from the END of a capture, not its
+        /// start: the timer is stopped while the pipeline works and
+        /// re-armed once it finishes. A slow Gemini call therefore pushes
+        /// the next sample back instead of landing on top of it, and the
+        /// spacing stays even when the network does not.
+        private void RunSegmentCapture()
+        {
+            _segmentTimer.Stop();
+            BeginCaptureCycle(true, success =>
             {
-                DoClassify(success => _overlay?.NotifyCycleComplete(success));
-            }
-            else
+                if (_overlay != null && !_overlay.IsDisposed) _overlay.NotifyCycleComplete(success);
+                if (!_segmentRunning) return;
+                if (_overlay != null && !_overlay.IsDisposed) _overlay.SetNextCapture(_segmentTimer.Interval);
+                _segmentTimer.Start();
+            });
+        }
+
+        /// Capture -> vision -> classify, once. onComplete always fires,
+        /// on the UI thread, exactly once.
+        private void BeginCaptureCycle(bool auto, Action<bool> onComplete)
+        {
+            if (_captureInFlight)
             {
-                _overlay?.NotifyCycleComplete(false);
+                TerminalLog("Skipped a capture - the previous one is still running.");
+                onComplete(false);
+                return;
             }
+            _captureInFlight = true;
+            _autoMode = auto;
+            if (_overlay != null && !_overlay.IsDisposed) _overlay.SetBusy(true);
+
+            Action<bool> finish = success =>
+            {
+                _captureInFlight = false;
+                _autoMode = false;
+                if (_overlay != null && !_overlay.IsDisposed) _overlay.SetBusy(false);
+                onComplete(success);
+            };
+
+            // Zoom's own window has to be moved and briefly flashed
+            // on-screen for the grab to work at all, and that is
+            // UI-thread-only work - it cannot move off with the rest.
+            // Stale paths from the previous capture would otherwise be
+            // attributed to this one if vision failed in between.
+            _lastCropPaths = new List<string>();
+
+            int saved = CapturePerStudent();
+
+            // Nobody had a camera on. That is a real observation about the
+            // room, not a failed capture, so it is recorded as one rather
+            // than dropped - and there is nothing to send to Gemini.
+            if (saved == 0)
+            {
+                if (_offCamUids.Count > 0)
+                {
+                    RecordSlide(new Dictionary<string, int> { { OffCamLabel, _offCamUids.Count } },
+                                OffCamObservations());
+                    TerminalLog($"No cameras on - recorded {_offCamUids.Count} off camera, nothing to classify.");
+                    finish(true);
+                }
+                else
+                {
+                    finish(false);
+                }
+                return;
+            }
+
+            DoRunVisionAsync(ok =>
+            {
+                if (!ok) { finish(false); return; }
+                DoClassify(finish);
+            });
+        }
+
+        /// Summarises one segment from the captures taken inside it.
+        private void EvaluateSegment(int segmentId)
+        {
+            var slides = _slides.Where(x => x.SegmentId == segmentId).ToList();
+            int minutes = (int)Math.Round((DateTime.Now - _segmentStartedAt).TotalMinutes);
+
+            if (slides.Count == 0)
+            {
+                TerminalLog($"Segment {segmentId} ended with no successful captures - nothing to evaluate.");
+                SetStatus(T("Segment ended - no captures.", "Segmen selesai - tidak ada tangkapan."));
+                return;
+            }
+
+            var totals = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var slide in slides)
+            {
+                if (slide.Counts == null) continue;
+                foreach (var kv in slide.Counts)
+                {
+                    int existing;
+                    totals[kv.Key] = totals.TryGetValue(kv.Key, out existing) ? existing + kv.Value : kv.Value;
+                }
+            }
+
+            var parts = new List<string>();
+            foreach (var kv in totals) parts.Add($"{kv.Key}={kv.Value}");
+            TerminalLog($"Segment {segmentId}: {slides.Count} capture(s) over ~{minutes}m - " +
+                        string.Join(", ", parts));
+
+            if (slides.Count < MinSamplesForPercentage)
+            {
+                TerminalLog($"Too few samples for a percentage (minimum {MinSamplesForPercentage}) - reporting raw labels only.");
+                SetStatus(T($"Segment {segmentId}: 1 sample only - too few for a percentage.",
+                            $"Segmen {segmentId}: baru 1 sampel - terlalu sedikit untuk persentase."));
+                return;
+            }
+
+            int focused, counted = 0;
+            totals.TryGetValue(FocusLabel, out focused);
+            foreach (var kv in totals)
+            {
+                if (NotCountedTowardFocus.Contains(kv.Key, StringComparer.OrdinalIgnoreCase)) continue;
+                counted += kv.Value;
+            }
+
+            if (counted <= 0)
+            {
+                SetStatus(T($"Segment {segmentId}: nothing countable.", $"Segmen {segmentId}: tidak ada yang bisa dihitung."));
+                return;
+            }
+
+            int pct = (int)Math.Round(focused * 100.0 / counted);
+            TerminalLog($"Segment {segmentId} focus share: {pct}% ({focused}/{counted} observations; " +
+                        $"{string.Join(", ", NotCountedTowardFocus)} excluded) across {slides.Count} sample(s).");
+            // Worded as a share of the moments sampled, not of the lecture.
+            // The two are not the same thing and the difference is the
+            // first question this number will be asked.
+            SetStatus(T($"Segment {segmentId}: {pct}% focused across {slides.Count} samples.",
+                        $"Segmen {segmentId}: {pct}% fokus dari {slides.Count} pengambilan."));
         }
 
         private void Overlay_RestoreRequested(object sender, EventArgs e)
@@ -1453,16 +1755,212 @@ namespace Attentio
             BringToFront();
         }
 
-        private void RecordSlide(Dictionary<string, int> counts)
+        private void RecordSlide(Dictionary<string, int> counts, List<StudentObservation> students = null)
         {
             var record = new SlideRecord
             {
                 Id = _slides.Count + 1,
                 CapturedAt = DateTime.Now,
                 Counts = counts,
+                SegmentId = _segmentId,
+                Students = students ?? new List<StudentObservation>(),
             };
             _slides.Add(record);
             _dashboard.AddSlide(record);
+        }
+
+        // --- Per-student attribution and presence ------------------------
+
+        /// Turns one capture into one row per student.
+        ///
+        /// attentio_vision pushes crop_paths in the same loop that builds
+        /// the composite, so crop_paths[i] is grid tile i+1; gemini.rs
+        /// labels tiles in that same reading order and reports
+        /// tile_index. Joining the two on the index recovers which label
+        /// belongs to which student, which is information the pipeline
+        /// was already producing and C# was discarding.
+        private List<StudentObservation> BuildObservations(List<Dictionary<string, object>> tiles)
+        {
+            var byUid = new Dictionary<uint, StudentObservation>();
+            var confidence = new Dictionary<uint, double>();
+
+            // tile_index (1-based) -> label, from the classifier.
+            var labels = new Dictionary<int, string>();
+            var scores = new Dictionary<int, double>();
+            if (tiles != null)
+            {
+                foreach (var tile in tiles)
+                {
+                    int? index = GetJsonInt(tile, "tile_index");
+                    if (index == null) continue;
+                    labels[index.Value] = GetJsonString(tile, "label_name") ?? "";
+                    scores[index.Value] = GetJsonDouble(tile, "confidence");
+                }
+            }
+
+            for (int i = 0; i < _lastCropPaths.Count; i++)
+            {
+                uint uid;
+                if (!TryUidFromCropPath(_lastCropPaths[i], out uid)) continue;
+
+                string label;
+                labels.TryGetValue(i + 1, out label);
+                double conf;
+                scores.TryGetValue(i + 1, out conf);
+
+                // Normally one face per pinned screenshot, but a lingering
+                // self-view picture-in-picture can give one student two
+                // tiles. Keep whichever the classifier was surer of
+                // rather than whichever happened to come second.
+                StudentObservation existing;
+                if (byUid.TryGetValue(uid, out existing) && confidence[uid] >= conf) continue;
+
+                double motion = UpdateSignature(uid, _lastCropPaths[i]);
+                int streak;
+                _staticStreak.TryGetValue(uid, out streak);
+
+                byUid[uid] = new StudentObservation
+                {
+                    Uid = uid,
+                    Name = DisplayNameFor(uid),
+                    Label = label ?? "",
+                    MotionScore = motion,
+                    StaticStreak = streak,
+                    SuspectedStatic = streak >= StaticStreakForFlag,
+                };
+                confidence[uid] = conf;
+            }
+
+            var observations = new List<StudentObservation>(byUid.Values);
+            observations.AddRange(OffCamObservations());
+
+            // Captured, camera on, but the detector accepted no face from
+            // their tile - a different situation from a camera that was
+            // off, and worth keeping apart on the teacher's screen.
+            foreach (var pair in _captureNames)
+            {
+                if (byUid.ContainsKey(pair.Key)) continue;
+                if (_offCamUids.Contains(pair.Key)) continue;
+                observations.Add(new StudentObservation
+                {
+                    Uid = pair.Key,
+                    Name = pair.Value,
+                    NoFaceFound = true,
+                });
+            }
+
+            var flagged = observations.Where(o => o.SuspectedStatic).ToList();
+            if (flagged.Count > 0)
+            {
+                TerminalLog("Suspected static image (camera on, picture not changing): " +
+                            string.Join(", ", flagged.Select(o => $"{o.Name} [{o.MotionScore:0.00}]")));
+            }
+            return observations;
+        }
+
+        private List<StudentObservation> OffCamObservations()
+        {
+            var list = new List<StudentObservation>();
+            foreach (uint uid in _offCamUids)
+            {
+                list.Add(new StudentObservation
+                {
+                    Uid = uid,
+                    Name = DisplayNameFor(uid),
+                    CameraOff = true,
+                });
+            }
+            return list;
+        }
+
+        /// student_{uid}_face{n}.png, written by attentio_vision from the
+        /// capture filename's stem.
+        private static bool TryUidFromCropPath(string path, out uint uid)
+        {
+            uid = 0;
+            if (string.IsNullOrEmpty(path)) return false;
+            string stem = Path.GetFileNameWithoutExtension(path) ?? "";
+            string[] parts = stem.Split('_');
+            return parts.Length >= 2 && uint.TryParse(parts[1], out uid);
+        }
+
+        /// Compares this capture's crop against the last one for the same
+        /// student and remembers the new one. Returns the mean absolute
+        /// difference, or -1 when there was nothing to compare against.
+        private double UpdateSignature(uint uid, string cropPath)
+        {
+            byte[] now = ComputeSignature(cropPath);
+            if (now == null) return -1;
+
+            byte[] before;
+            double difference = _signatures.TryGetValue(uid, out before)
+                ? SignatureDifference(before, now)
+                : -1;
+            _signatures[uid] = now;
+
+            if (difference < 0)
+            {
+                _staticStreak[uid] = 0;
+            }
+            else if (difference < StaticPixelThreshold)
+            {
+                int streak;
+                _staticStreak.TryGetValue(uid, out streak);
+                _staticStreak[uid] = streak + 1;
+            }
+            else
+            {
+                _staticStreak[uid] = 0;
+            }
+            return difference;
+        }
+
+        /// A small greyscale thumbnail of a face crop.
+        ///
+        /// Read through a stream rather than Image.FromFile, which holds
+        /// the file open for the lifetime of the Image and would block
+        /// the capture purge later.
+        private static byte[] ComputeSignature(string path)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+                using (var stream = File.OpenRead(path))
+                using (var source = Image.FromStream(stream))
+                using (var small = new Bitmap(SignatureSize, SignatureSize))
+                {
+                    using (var g = Graphics.FromImage(small))
+                    {
+                        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                        g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                        g.DrawImage(source, 0, 0, SignatureSize, SignatureSize);
+                    }
+
+                    var bytes = new byte[SignatureSize * SignatureSize];
+                    int at = 0;
+                    for (int y = 0; y < SignatureSize; y++)
+                    {
+                        for (int x = 0; x < SignatureSize; x++)
+                        {
+                            Color c = small.GetPixel(x, y);
+                            bytes[at++] = (byte)((c.R * 299 + c.G * 587 + c.B * 114) / 1000);
+                        }
+                    }
+                    return bytes;
+                }
+            }
+            catch
+            {
+                return null;   // an unreadable crop is not worth failing a capture over
+            }
+        }
+
+        private static double SignatureDifference(byte[] a, byte[] b)
+        {
+            if (a == null || b == null || a.Length == 0 || a.Length != b.Length) return -1;
+            long sum = 0;
+            for (int i = 0; i < a.Length; i++) sum += Math.Abs(a[i] - b[i]);
+            return (double)sum / a.Length;
         }
 
         /// Re-applies the current palette/language to the controls BuildUi()
@@ -1567,6 +2065,17 @@ namespace Attentio
             StartVirtualDisplayIfManaged();
 
             var settings = Settings.Load(out string settingsError);
+            if (settings == null)
+            {
+                // First run on this machine, or someone deleted the file.
+                // Walk the teacher through it rather than leaving them on
+                // a disabled Join button with a sentence about a .env file
+                // they have never heard of.
+                if (FirstRunForm.RunSetup(this))
+                {
+                    settings = Settings.Load(out settingsError);
+                }
+            }
             if (settings == null)
             {
                 SetStatus("Setup needed: " + settingsError);
@@ -1747,6 +2256,42 @@ namespace Attentio
             return null;
         }
 
+        /// Zoom is parked on this display and screenshotted there, so its
+        /// size decides how many pixels each student's face is made of.
+        /// A virtual display left at 800x600 squeezes the Zoom window,
+        /// which shrinks every tile and hands the detector a worse image
+        /// than it needs to do its job.
+        ///
+        /// A no-op when the display is already this size, which is the
+        /// normal case after the first capture. Never touches the primary
+        /// monitor - FindOffstageScreen only ever returns a secondary.
+        private const int OffstageWidth = 1920;
+        private const int OffstageHeight = 1080;
+
+        private Screen EnsureOffstageResolution(Screen offstage)
+        {
+            if (offstage == null || offstage.Primary) return offstage;
+            if (offstage.Bounds.Width >= OffstageWidth && offstage.Bounds.Height >= OffstageHeight) return offstage;
+
+            string name = offstage.DeviceName;
+            string error;
+            if (!VirtualDisplay.TrySetResolution(name, OffstageWidth, OffstageHeight, out error))
+            {
+                TerminalLog($"Capture: couldn't set {name} to {OffstageWidth}x{OffstageHeight} - {error} " +
+                            "Carrying on at its current size.");
+                return offstage;
+            }
+
+            TerminalLog($"Capture: set {name} to {OffstageWidth}x{OffstageHeight}.");
+            // Screen objects cache their bounds, so the old one still
+            // reports the pre-change size - look it up again.
+            foreach (Screen screen in Screen.AllScreens)
+            {
+                if (screen.DeviceName == name) return screen;
+            }
+            return offstage;
+        }
+
         private void HideMeetingWindow()
         {
             try
@@ -1791,56 +2336,95 @@ namespace Attentio
         /// overlay's Capture->RunVision->Classify cycle
         /// (CaptureOverlayForm). Returns whether a usable composite grid
         /// came out the other end.
-        private bool DoRunVision()
+        /// Reports a pipeline problem. Unattended, a modal dialog is the
+        /// wrong answer - it would block every capture behind it and sit
+        /// on the teacher's screen during the lecture - so in auto mode
+        /// this goes to the status line and the terminal log instead.
+        private void ReportProblem(string text, string caption)
         {
-            try
+            TerminalLog(caption + ": " + text);
+            if (_autoMode)
             {
-                string exeDir = AppDomain.CurrentDomain.BaseDirectory;
-                string capturesDir = Path.Combine(exeDir, "captures");
-                string modelPath = Path.Combine(exeDir, "models", "best_yolov8m_face_expr_resplit.onnx");
-                string outputDir = Path.Combine(exeDir, "captures", "vision_output");
+                SetStatus(caption + " - see terminal log.");
+                return;
+            }
+            MessageBox.Show(text, caption, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
 
-                if (!Directory.Exists(capturesDir) || Directory.GetFiles(capturesDir, "student_*.png").Length == 0)
-                {
-                    MessageBox.Show("No captured students found. Click Capture first (while in a meeting).",
-                        "Run Vision", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return false;
-                }
-                if (!File.Exists(modelPath))
-                {
-                    MessageBox.Show(
-                        $"Model file not found:\n{modelPath}\n\nCopy best_yolov8m_face_expr_resplit.onnx into the 'models' folder next to Attentio.exe.",
-                        "Run Vision", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return false;
-                }
+        /// The vision stage, off the UI thread.
+        ///
+        /// RustInterop.RunPipeline is a synchronous native call that runs
+        /// YOLO over every captured tile - seconds of work. Run from a
+        /// timer tick on the UI thread it froze the overlay solid for the
+        /// duration of every capture, which at one manual capture nobody
+        /// noticed and at eighteen automatic ones per lecture is the first
+        /// thing anyone sees. Only the native call moves: the checks
+        /// before it and the parsing after it stay on the UI thread, so
+        /// the _last* fields are still only ever touched from one thread.
+        private void DoRunVisionAsync(Action<bool> onComplete)
+        {
+            string exeDir = AppDomain.CurrentDomain.BaseDirectory;
+            string capturesDir = Path.Combine(exeDir, "captures");
+            string modelPath = Path.Combine(exeDir, "models", "best_yolov8m_face_expr_resplit.onnx");
+            string outputDir = Path.Combine(exeDir, "captures", "vision_output");
 
-                SetStatus("Running YOLO + composite...");
-                string json = RustInterop.RunPipeline(capturesDir, modelPath, outputDir);
-                SetStatus("Vision pipeline finished.");
-                TerminalLog("Run Vision result: " + json);
+            if (!Directory.Exists(capturesDir) || Directory.GetFiles(capturesDir, "student_*.png").Length == 0)
+            {
+                ReportProblem("No captured students found. Click Capture first (while in a meeting).", "Run Vision");
+                onComplete(false);
+                return;
+            }
+            if (!File.Exists(modelPath))
+            {
+                ReportProblem(
+                    $"Model file not found:\n{modelPath}\n\nCopy best_yolov8m_face_expr_resplit.onnx into the 'models' folder next to Attentio.exe.",
+                    "Run Vision");
+                onComplete(false);
+                return;
+            }
 
-                var dict = ParseJsonObject(json);
-                if (dict != null && !dict.ContainsKey("error"))
+            SetStatus("Running YOLO + composite...");
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                string json = null;
+                string failure = null;
+                try { json = RustInterop.RunPipeline(capturesDir, modelPath, outputDir); }
+                catch (Exception ex) { failure = ex.ToString(); }
+
+                Action finish = () =>
                 {
-                    string compositePath = GetJsonString(dict, "composite_path");
-                    if (!string.IsNullOrEmpty(compositePath))
+                    if (failure != null)
                     {
-                        _lastCompositePath = compositePath;
-                        _lastNumTiles = GetJsonInt(dict, "faces_accepted") ?? 0;
-                        _lastGridCols = (uint)(GetJsonInt(dict, "grid_cols") ?? 0);
-                        _lastGridRows = (uint)(GetJsonInt(dict, "grid_rows") ?? 0);
-                        _lastTileW = (uint)(GetJsonInt(dict, "tile_w") ?? 0);
-                        _lastTileH = (uint)(GetJsonInt(dict, "tile_h") ?? 0);
-                        return _lastNumTiles > 0;
+                        ReportProblem(failure, "Run Vision failed");
+                        onComplete(false);
+                        return;
                     }
-                }
-                return false;
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(ex.ToString(), "Run Vision failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return false;
-            }
+                    SetStatus("Vision pipeline finished.");
+                    TerminalLog("Run Vision result: " + json);
+                    onComplete(ApplyVisionResult(json));
+                };
+                if (InvokeRequired) Invoke(finish); else finish();
+            });
+        }
+
+        /// Parses what the Rust pipeline returned and records the composite
+        /// grid it produced. UI thread only.
+        private bool ApplyVisionResult(string json)
+        {
+            var dict = ParseJsonObject(json);
+            if (dict == null || dict.ContainsKey("error")) return false;
+
+            string compositePath = GetJsonString(dict, "composite_path");
+            if (string.IsNullOrEmpty(compositePath)) return false;
+
+            _lastCompositePath = compositePath;
+            _lastCropPaths = GetJsonStringList(dict, "crop_paths");
+            _lastNumTiles = GetJsonInt(dict, "faces_accepted") ?? 0;
+            _lastGridCols = (uint)(GetJsonInt(dict, "grid_cols") ?? 0);
+            _lastGridRows = (uint)(GetJsonInt(dict, "grid_rows") ?? 0);
+            _lastTileW = (uint)(GetJsonInt(dict, "tile_w") ?? 0);
+            _lastTileH = (uint)(GetJsonInt(dict, "tile_h") ?? 0);
+            return _lastNumTiles > 0;
         }
 
         /// The Classify step on its own, driven by the same overlay
@@ -1852,8 +2436,7 @@ namespace Attentio
         {
             if (string.IsNullOrEmpty(_lastCompositePath) || _lastNumTiles <= 0)
             {
-                MessageBox.Show("No composite grid available. Click Run Vision first.",
-                    "Classify", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                ReportProblem("No composite grid available. Click Run Vision first.", "Classify");
                 onComplete?.Invoke(false);
                 return;
             }
@@ -1861,7 +2444,7 @@ namespace Attentio
             string apiKey = Settings.LoadGeminiApiKey(out string keyError);
             if (string.IsNullOrEmpty(apiKey))
             {
-                MessageBox.Show(keyError, "Classify", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                ReportProblem(keyError, "Classify");
                 onComplete?.Invoke(false);
                 return;
             }
@@ -1896,6 +2479,7 @@ namespace Attentio
 
                 bool success = false;
                 Dictionary<string, int> slideCounts = null;
+                List<Dictionary<string, object>> tiles = null;
 
                 if (json != null)
                 {
@@ -1927,7 +2511,14 @@ namespace Attentio
                                 int.TryParse(Convert.ToString(kv.Value), out int n);
                                 slideCounts[kv.Key] = n;
                             }
-                            TerminalLog("Class counts: " + string.Join(", ", parts));
+                            // The off-camera students never reached Gemini
+                            // - they were never screenshotted - so their
+                            // tally is added here, on the one path where a
+                            // slide actually gets recorded.
+                            if (_offCamUids.Count > 0) slideCounts[OffCamLabel] = _offCamUids.Count;
+                            tiles = GetJsonObjectList(dict, "classifications");
+                            TerminalLog("Class counts: " + string.Join(", ", parts) +
+                                        (_offCamUids.Count > 0 ? $", {OffCamLabel}={_offCamUids.Count}" : ""));
                             success = true;
                         }
                     }
@@ -1945,7 +2536,7 @@ namespace Attentio
                         SetStatus("Classify finished - see terminal log.");
                         if (success && slideCounts != null)
                         {
-                            RecordSlide(slideCounts);
+                            RecordSlide(slideCounts, BuildObservations(tiles));
                         }
                         onComplete?.Invoke(success);
                     }));
@@ -1955,7 +2546,7 @@ namespace Attentio
                     SetStatus("Classify finished - see terminal log.");
                     if (success && slideCounts != null)
                     {
-                        RecordSlide(slideCounts);
+                        RecordSlide(slideCounts, BuildObservations(tiles));
                     }
                     onComplete?.Invoke(success);
                 }
@@ -1988,6 +2579,13 @@ namespace Attentio
             return dict[key].ToString();
         }
 
+        private static double GetJsonDouble(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return 0;
+            try { return Convert.ToDouble(dict[key], System.Globalization.CultureInfo.InvariantCulture); }
+            catch { return 0; }
+        }
+
         private static int? GetJsonInt(Dictionary<string, object> dict, string key)
         {
             if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return null;
@@ -1998,6 +2596,20 @@ namespace Attentio
         {
             if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return null;
             return dict[key] as Dictionary<string, object>;
+        }
+
+        private static List<Dictionary<string, object>> GetJsonObjectList(Dictionary<string, object> dict, string key)
+        {
+            var result = new List<Dictionary<string, object>>();
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return result;
+            var enumerable = dict[key] as System.Collections.IEnumerable;
+            if (enumerable == null) return result;
+            foreach (object item in enumerable)
+            {
+                var row = item as Dictionary<string, object>;
+                if (row != null) result.Add(row);
+            }
+            return result;
         }
 
         private static List<string> GetJsonStringList(Dictionary<string, object> dict, string key)
@@ -2073,7 +2685,9 @@ namespace Attentio
         /// the bot itself. Replaces the earlier full-gallery-page approach,
         /// which also sidesteps the still-unresolved SwitchToVideoWall
         /// SDKERR_WRONG_USAGE issue entirely - pinning doesn't need it.
-        private void CapturePerStudent()
+        /// Screenshots every student whose camera is on, and records
+        /// the rest as off camera. Returns how many screenshots it saved.
+        private int CapturePerStudent()
         {
             try
             {
@@ -2083,7 +2697,7 @@ namespace Attentio
                 if (partCtrl == null || videoCtrl == null || uiCtrl == null)
                 {
                     SetStatus("No meeting controllers - are you in a meeting?");
-                    return;
+                    return 0;
                 }
 
                 ValueType hFirstBoxed = default(HWNDDotNet);
@@ -2092,13 +2706,13 @@ namespace Attentio
                 if (err != SDKError.SDKERR_SUCCESS)
                 {
                     SetStatus("Couldn't get meeting window handle: " + err);
-                    return;
+                    return 0;
                 }
                 HWNDDotNet hFirst = (HWNDDotNet)hFirstBoxed;
                 if (hFirst.value == 0)
                 {
                     SetStatus("Meeting window handle is empty.");
-                    return;
+                    return 0;
                 }
                 IntPtr hwnd = new IntPtr(hFirst.value);
 
@@ -2139,9 +2753,11 @@ namespace Attentio
                     Screen offstage = FindOffstageScreen();
                     if (offstage != null)
                     {
+                        offstage = EnsureOffstageResolution(offstage);
                         targetX = offstage.Bounds.X;
                         targetY = offstage.Bounds.Y;
-                        TerminalLog($"Capture: parking Zoom on the offstage display at ({targetX},{targetY}).");
+                        TerminalLog($"Capture: parking Zoom on the offstage display at ({targetX},{targetY}) " +
+                                    $"[{offstage.Bounds.Width}x{offstage.Bounds.Height}].");
                     }
                     else
                     {
@@ -2188,7 +2804,7 @@ namespace Attentio
                 if (userIds == null || userIds.Length == 0)
                 {
                     SetStatus("No participants found.");
-                    return;
+                    return 0;
                 }
 
                 // DEBUG: dump real SDK-reported state for every participant
@@ -2218,6 +2834,9 @@ namespace Attentio
                     try { File.Delete(old); } catch { /* ignore - stale file from a previous run */ }
                 }
 
+                _captureNames.Clear();
+                _offCamUids.Clear();
+
                 int saved = 0, skipped = 0;
                 foreach (uint uid in userIds)
                 {
@@ -2228,11 +2847,30 @@ namespace Attentio
                     // skip the bot itself and whoever is host (the teacher).
                     if (info.IsMySelf() || info.IsHost()) { skipped++; continue; }
 
-                    // TODO: GetUserName() didn't compile against the actual
-                    // referenced zoom_sdk_dotnet_wrap.dll on this machine -
-                    // using uid as a placeholder until we confirm the real
-                    // member name via IntelliSense/F12 on IUserInfoDotNetWrap.
-                    string name = $"user{uid}";
+                    // The .NET wrapper exposes this as GetUserNameW, not
+                    // GetUserName: the C++ header's GetUserName is a Win32
+                    // macro that expands to the W variant under UNICODE,
+                    // and the generated wrapper inherited the expanded
+                    // name. Confirmed against the referenced assembly's
+                    // own metadata, where it is one of the eleven members
+                    // of IUserInfoDotNetWrap.
+                    string name = null;
+                    try { name = info.GetUserNameW(); }
+                    catch { /* fall through to the uid placeholder */ }
+                    if (string.IsNullOrWhiteSpace(name)) name = "user" + uid;
+                    _captureNames[uid] = name.Trim();
+
+                    // A camera that is off is a fact the SDK already
+                    // knows, so don't spend a pin and 1.2 seconds taking a
+                    // screenshot of a name badge to find out. At a dozen
+                    // students with half of them off camera this is the
+                    // difference between a 15-second capture and an
+                    // 8-second one.
+                    if (!info.IsVideoOn())
+                    {
+                        _offCamUids.Add(uid);
+                        continue;
+                    }
 
                     SDKError pinErr = videoCtrl.PinVideoToFirstView(uid);
                     if (pinErr != SDKError.SDKERR_SUCCESS) { skipped++; continue; }
@@ -2244,7 +2882,9 @@ namespace Attentio
                     Bitmap bmp = CaptureWindowToBitmap(hwnd);
                     if (bmp != null)
                     {
-                        string path = Path.Combine(captureDir, $"student_{uid}_{SanitizeFileNamePart(name)}.png");
+                        // uid only - see _captureNames for why the name
+                        // stays out of the filename.
+                        string path = Path.Combine(captureDir, $"student_{uid}.png");
                         bmp.Save(path, ImageFormat.Png);
                         bmp.Dispose();
                         saved++;
@@ -2259,12 +2899,29 @@ namespace Attentio
                 SetWindowPos(hwnd, IntPtr.Zero, OFFSCREEN_X, OFFSCREEN_Y, 0, 0, flags);
 
                 string modeLabel = testMode == "0" ? "" : $" [TEST {testMode}]";
-                SetStatus($"Captured {saved} student(s){modeLabel}, skipped {skipped} (teacher/bot/failed) -> {captureDir}");
+                SetStatus($"Captured {saved} student(s){modeLabel}, {_offCamUids.Count} off camera, " +
+                          $"skipped {skipped} (teacher/bot/failed) -> {captureDir}");
+                if (_offCamUids.Count > 0)
+                {
+                    TerminalLog("Camera off: " + string.Join(", ", _offCamUids.Select(DisplayNameFor)));
+                }
+                return saved;
             }
             catch (Exception ex)
             {
                 SetStatus("Capture failed: " + ex.Message);
             }
+            return 0;
+        }
+
+        /// What the teacher reads for a participant: the Zoom display
+        /// name if we have one, the uid if we don't.
+        private string DisplayNameFor(uint uid)
+        {
+            string name;
+            return _captureNames.TryGetValue(uid, out name) && !string.IsNullOrEmpty(name)
+                ? name
+                : "user" + uid;
         }
 
         private void OnMeetingStatusChanged(MeetingStatus status, int iResult)

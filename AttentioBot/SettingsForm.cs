@@ -1,4 +1,4 @@
-// The real Settings screen, scoped to exactly what the app can actually do
+﻿// The real Settings screen, scoped to exactly what the app can actually do
 // right now - matches Settings.dc.html's card layout and copy, but every
 // control here is wired to something real:
 //   - Gemini model -> passed as modelOverride into RustInterop.ClassifyComposite
@@ -15,6 +15,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Linq;
 using System.Windows.Forms;
 
 namespace Attentio
@@ -45,6 +46,12 @@ namespace Attentio
         private readonly AppSettings _working;
         private RoundedSelect _cmbModel;
         private RoundedSelect _cmbDisplay;
+        private RoundedSelect _cmbInterval;
+
+        /// The intervals the picker offers, in minutes, in the order it
+        /// lists them. Anything else in the settings file is kept as-is
+        /// and simply shown as the nearest of these.
+        private static readonly int[] IntervalChoices = { 3, 5, 10 };
         private Label _lblDisplayState;
         private RoundedButton _btnDisplayToggle;
         private List<DisplayDevice> _displays = new List<DisplayDevice>();
@@ -133,6 +140,8 @@ namespace Attentio
                 _working.AutoManageVirtualDisplay = _togAutoDisplay.Checked;
                 _working.VirtualDisplayInstanceId = SelectedDisplayId() ?? "";
                 _working.NotificationSoundEnabled = _togSound.Checked;
+                if (_cmbInterval.SelectedIndex >= 0 && _cmbInterval.SelectedIndex < IntervalChoices.Length)
+                    _working.CaptureIntervalMinutes = IntervalChoices[_cmbInterval.SelectedIndex];
                 _working.ThemeIsDark = _segTheme.SelectedIndex == 1;
                 _working.LanguageIsIndonesian = _segLanguage.SelectedIndex == 1;
                 _working.Save();
@@ -193,8 +202,34 @@ namespace Attentio
             _scroll.Controls.Add(cardAi);
             y += cardAi.Height + 14;
 
+            // --- Credentials -------------------------------------------------
+            // The same screen the first run shows. Without a way back to it,
+            // a mistyped key or a rotated secret would mean editing
+            // zoom_app.env by hand - exactly what that screen exists to avoid.
+            var cardKeys = NewCard(cardLeft, y, cardW, 108, Loc.T("CREDENTIALS", "KREDENSIAL"));
+            cardKeys.Controls.Add(LabelPair(10, 40, Loc.T("Zoom SDK and Gemini keys", "Kunci Zoom SDK dan Gemini"),
+                Loc.T("Stored in a text file beside Attentio on this laptop. Saved keys are never shown again - leave a box blank to keep it.",
+                      "Disimpan dalam berkas teks di samping Attentio di laptop ini. Kunci tersimpan tidak ditampilkan lagi - kosongkan kotaknya untuk tetap memakainya."), 360));
+            var btnKeys = new RoundedButton
+            {
+                Text = Loc.T("Set up keys", "Atur kunci"),
+                Left = cardW - 140, Top = 44, Width = 120, Height = 34,
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                CornerRadius = 8,
+                DesignBackColor = Theme.Surface,
+                BorderColor = InputBorder,
+                BorderThickness = 1,
+                HoverBackColor = Theme.Hover,
+                ForeColor = InkNavy,
+                Font = new Font("Segoe UI", 8.75f, FontStyle.Bold),
+            };
+            btnKeys.Click += (s2, e2) => FirstRunForm.RunSetup(FindForm());
+            cardKeys.Controls.Add(btnKeys);
+            _scroll.Controls.Add(cardKeys);
+            y += cardKeys.Height + 14;
+
             // --- Automation --------------------------------------------------
-            var cardAuto = NewCard(cardLeft, y, cardW, 212, Loc.T("AUTOMATION", "OTOMATISASI"));
+            var cardAuto = NewCard(cardLeft, y, cardW, 276, Loc.T("AUTOMATION", "OTOMATISASI"));
 
             // 300, not 360: the picker starts at cardW - 260, and these
             // labels are opaque - a wider one paints over it.
@@ -264,6 +299,37 @@ namespace Attentio
                 Font = new Font("Segoe UI", 8f),
             };
             cardAuto.Controls.Add(lblAutoNote);
+
+            var divInterval = new Panel
+            {
+                Left = 10, Top = 212, Width = cardW - 20, Height = 1, BackColor = CardBorder,
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            };
+            cardAuto.Controls.Add(divInterval);
+
+            cardAuto.Controls.Add(LabelPair(10, 226, Loc.T("Capture interval", "Jeda pengambilan"),
+                Loc.T("How often Attentio samples the class while a slide segment is running.",
+                      "Seberapa sering Attentio mengambil sampel kelas selama satu segmen slide berjalan."), 300));
+            _cmbInterval = new RoundedSelect
+            {
+                Left = cardW - 160, Top = 226, Width = 140, Height = 34,
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                Font = new Font("Segoe UI", 9f),
+            };
+            _cmbInterval.SetItems(IntervalChoices
+                .Select(m => Loc.T(m + " minutes", "" + m + " menit"))
+                .ToArray());
+            // Nearest listed choice, so a value typed straight into the
+            // JSON still shows the picker in a sensible position instead
+            // of blank.
+            int best = 0;
+            for (int i = 1; i < IntervalChoices.Length; i++)
+            {
+                if (Math.Abs(IntervalChoices[i] - _working.CaptureIntervalMinutes) <
+                    Math.Abs(IntervalChoices[best] - _working.CaptureIntervalMinutes)) best = i;
+            }
+            _cmbInterval.SelectedIndex = best;
+            cardAuto.Controls.Add(_cmbInterval);
 
             _scroll.Controls.Add(cardAuto);
             y += cardAuto.Height + 14;

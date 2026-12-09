@@ -1,13 +1,14 @@
-// The small, draggable, always-on-top "capture overlay" the app shows in
+﻿// The small, draggable, always-on-top "capture overlay" the app shows in
 // place of the main window once the teacher clicks Start Capture - matches
 // CaptureOverlay.dc.html: a white rounded panel with the mascot + an online
 // dot, a live counter, and equal-size rounded-square Pause/Play buttons.
 //
-// This form owns none of the actual capture/vision/classify logic - it just
-// raises PlayClicked, and MainForm (which already has CapturePerStudent/
-// DoRunVision/DoClassify) runs the real pipeline and reports back via
-// IncrementCounter(). Keeping it this way means the overlay has no idea
-// about Rust, Zoom, or Gemini at all - it's just a remote control.
+// This form owns none of the actual capture/vision/classify logic - it
+// just raises SegmentStarted/SegmentEnded, and MainForm runs the real
+// pipeline on a timer and reports back through NotifyCycleComplete,
+// SetBusy and SetNextCapture. Keeping it this way means the overlay has
+// no idea about Rust, Zoom, or Gemini at all - it's just a remote
+// control, and the one button the teacher touches during a lecture.
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -19,10 +20,14 @@ namespace Attentio
 {
     public sealed class CaptureOverlayForm : Form
     {
-        /// Fired when the teacher presses Play while not paused. MainForm
-        /// should run one full capture cycle and call IncrementCounter()
-        /// (or SetBusy(false) on failure) when it's done.
-        public event EventHandler PlayClicked;
+        /// Fired when the teacher presses play, arming a slide segment.
+        /// MainForm captures immediately and then keeps capturing on the
+        /// interval from Settings until SegmentEnded.
+        public event EventHandler SegmentStarted;
+
+        /// Fired when the teacher presses pause. The segment is closed and
+        /// evaluated; it is not resumable, the next play opens a new one.
+        public event EventHandler SegmentEnded;
 
         /// Fired when the teacher double-clicks the widget to bring the
         /// full dashboard back - there's no other way back from this small
@@ -46,12 +51,33 @@ namespace Attentio
         }
 
         private Panel _pnlCounter;
+        private Panel _pnlProgress;
         private RoundedButton _btnStop;
         private RoundedButton _btnPlay;
         private Panel _onlineDot;
+        private Panel _card;
+        private Timer _uiTimer;
+
+        /// Built once. A Font is disposable, and the toggle is pressed
+        /// every slide for a whole lecture - allocating a new pair on
+        /// each press leaks one per press until the finalizer gets to it.
+        private Font _fontPlay;
+        private Font _fontPause;
 
         private int _count;
         private bool _busy;
+
+        /// True between play and pause - a slide segment is armed and the
+        /// app is sampling on a timer.
+        private bool _running;
+
+        /// Drives the thin progress line under the counter: how long the
+        /// current wait is, and when it ends. Purely cosmetic - MainForm
+        /// owns the real timer.
+        private DateTime _nextCaptureAt;
+        private int _intervalMs;
+
+        public bool IsRunning { get { return _running; } }
 
         private Point _dragStart;
         private bool _dragging;
@@ -105,7 +131,10 @@ namespace Attentio
             int mascotTop = y;
             y += item + gap;
             int counterTop = y;
-            y += counterH + gap;
+            y += counterH + barGap;
+            int progH = Math.Max(2, P(4));
+            int progressTop = y;
+            y += progH + gap;
             int stopTop = y;
             y += item + gap;
             int playTop = y;
@@ -119,6 +148,7 @@ namespace Attentio
             // window - that mismatch was drawing a second rounded outline
             // inside the widget's edge.
             var card = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Surface };
+            _card = card;
             card.Paint += (s, e) =>
             {
                 var g = e.Graphics;
@@ -127,7 +157,11 @@ namespace Attentio
                 using (var path = UiPaint.RoundedRect(rect, ScaledRadius))
                 {
                     using (var bg = new SolidBrush(Theme.Surface)) g.FillPath(bg, path);
-                    using (var pen = new Pen(Theme.BorderSoft, 1)) g.DrawPath(pen, path);
+                    // A running segment has to be unmistakable from across
+                    // the room: a teacher who thinks capture is off while
+                    // it is on is the one failure mode that matters here.
+                    using (var pen = _running ? new Pen(Theme.Brand, 2) : new Pen(Theme.BorderSoft, 1))
+                        g.DrawPath(pen, path);
                 }
 
                 // Drag handle - the pair of short bars from the design.
@@ -186,7 +220,8 @@ namespace Attentio
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 int size = _onlineDot.Width - 1;
                 using (var ring = new SolidBrush(Theme.Surface)) e.Graphics.FillEllipse(ring, 0, 0, size, size);
-                using (var dot = new SolidBrush(Theme.Good))
+                Color state = _busy ? Theme.Warn : (_running ? Theme.Brand : Theme.Good);
+                using (var dot = new SolidBrush(state))
                     e.Graphics.FillEllipse(dot, size / 5f, size / 5f, size * 0.6f, size * 0.6f);
             };
 
@@ -212,6 +247,40 @@ namespace Attentio
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                 }
             };
+
+            // --- Countdown to the next automatic capture -----------------
+            // Only drawn while a segment is running. It answers the one
+            // question the counter can't: is this thing still going, and
+            // how long until it samples again.
+            _pnlProgress = new Panel { Left = pad, Top = progressTop, Width = item, Height = progH, BackColor = Theme.Surface };
+            _pnlProgress.Paint += (s, e) =>
+            {
+                if (!_running) return;
+                var g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                var track = new Rectangle(0, 0, _pnlProgress.Width - 1, _pnlProgress.Height - 1);
+                if (track.Width <= 1 || track.Height < 1) return;
+                using (var path = UiPaint.RoundedRect(track, 999))
+                using (var bg = new SolidBrush(Theme.SurfaceAlt))
+                    g.FillPath(bg, path);
+
+                double done = 0;
+                if (_intervalMs > 0)
+                {
+                    double remain = (_nextCaptureAt - DateTime.Now).TotalMilliseconds;
+                    done = 1.0 - Math.Max(0, Math.Min(1, remain / _intervalMs));
+                }
+                int w = (int)Math.Round(track.Width * done);
+                if (w <= 1) return;
+                using (var path = UiPaint.RoundedRect(new Rectangle(0, 0, w, track.Height), 999))
+                using (var fill = new SolidBrush(_busy ? Theme.Warn : Theme.Brand))
+                    g.FillPath(fill, path);
+            };
+
+            // Cosmetic only, and cheap: one repaint a second of a 36x4
+            // strip. Stopped whenever no segment is running.
+            _uiTimer = new Timer { Interval = 1000 };
+            _uiTimer.Tick += (s, e) => { if (_pnlProgress != null) _pnlProgress.Invalidate(); };
 
             // --- Stop (red) / Capture (blue) -----------------------------
             // Red ends the capture session and brings the full app window
@@ -244,6 +313,7 @@ namespace Attentio
             card.Controls.Add(_onlineDot);
             card.Controls.Add(mascotBox);
             card.Controls.Add(_pnlCounter);
+            card.Controls.Add(_pnlProgress);
             card.Controls.Add(_btnStop);
             card.Controls.Add(_btnPlay);
             Controls.Add(card);
@@ -293,12 +363,62 @@ namespace Attentio
                 Region = new Region(path);
         }
 
+        // The one control the teacher touches mid-lecture, so it is a
+        // toggle rather than a second button: at 36px wide, two stacked
+        // buttons is a misclick waiting to happen. Deliberately NOT
+        // disabled while a capture is in flight - ending a segment is a
+        // different action from starting one and must always be available.
+        // MainForm guards against overlapping captures on its side.
         private void BtnPlay_Click(object sender, EventArgs e)
         {
-            if (_busy) return;
-            _busy = true;
-            _btnPlay.Enabled = false;
-            PlayClicked?.Invoke(this, EventArgs.Empty);
+            bool starting = !_running;
+            SetRunning(starting);
+            EventHandler h = starting ? SegmentStarted : SegmentEnded;
+            if (h != null) h(this, EventArgs.Empty);
+        }
+
+        /// Puts the widget into or out of its running state without
+        /// raising the events - MainForm calls this to force a stop when
+        /// Zoom drops out from under a live segment.
+        public void SetRunning(bool running)
+        {
+            if (InvokeRequired) { Invoke(new Action(() => SetRunning(running))); return; }
+            _running = running;
+            if (running) _count = 0;    // the counter is per segment, not per session
+
+            if (_fontPlay == null)
+            {
+                _fontPlay = new Font("Segoe UI", 10f);
+                _fontPause = new Font("Segoe UI", 11f, FontStyle.Bold);
+            }
+            _btnPlay.Text = running ? "\u2016" : "\u25b6";
+            _btnPlay.Font = running ? _fontPause : _fontPlay;
+            _btnPlay.DesignBackColor = running ? Theme.Warn : Theme.Brand;
+            _btnPlay.HoverBackColor = running ? Theme.Mix(Theme.Warn, Color.Black, 0.12f) : Theme.BrandHover;
+            _btnPlay.Enabled = true;
+
+            if (running) _uiTimer.Start(); else { _uiTimer.Stop(); _busy = false; }
+            Refresh();
+        }
+
+        /// How long until the next automatic capture, so the progress line
+        /// can fill. Called by MainForm each time it arms the interval.
+        public void SetNextCapture(int intervalMs)
+        {
+            if (InvokeRequired) { Invoke(new Action(() => SetNextCapture(intervalMs))); return; }
+            _intervalMs = Math.Max(0, intervalMs);
+            _nextCaptureAt = DateTime.Now.AddMilliseconds(_intervalMs);
+            if (_pnlProgress != null) _pnlProgress.Invalidate();
+        }
+
+        /// Amber dot while the pipeline is actually working, so a capture
+        /// that takes ten seconds doesn't look like a frozen widget.
+        public void SetBusy(bool busy)
+        {
+            if (InvokeRequired) { Invoke(new Action(() => SetBusy(busy))); return; }
+            _busy = busy;
+            if (_onlineDot != null) _onlineDot.Invalidate();
+            if (_pnlProgress != null) _pnlProgress.Invalidate();
         }
 
         private static Image LoadOverlayMascot()
@@ -313,8 +433,10 @@ namespace Attentio
             return null;
         }
 
-        /// Called by MainForm once a capture cycle it started (in response
-        /// to PlayClicked) finishes.
+        /// Called by MainForm once a capture cycle finishes. The counter
+        /// only moves on a capture that actually produced a result - a
+        /// failed cycle must not inflate the sample count a percentage is
+        /// later computed from.
         public void NotifyCycleComplete(bool success)
         {
             if (InvokeRequired) { Invoke(new Action(() => NotifyCycleComplete(success))); return; }
@@ -324,7 +446,21 @@ namespace Attentio
                 _count++;
                 _pnlCounter.Invalidate();
             }
+            if (_onlineDot != null) _onlineDot.Invalidate();
             _btnPlay.Enabled = true;
+        }
+
+        /// A Timer is not a child control, so the form's own Dispose does
+        /// not take it with it.
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_uiTimer != null) { _uiTimer.Stop(); _uiTimer.Dispose(); _uiTimer = null; }
+                if (_fontPlay != null) { _fontPlay.Dispose(); _fontPlay = null; }
+                if (_fontPause != null) { _fontPause.Dispose(); _fontPause = null; }
+            }
+            base.Dispose(disposing);
         }
 
         private void Card_MouseDown(object sender, MouseEventArgs e)

@@ -1,4 +1,4 @@
-; Inno Setup script for Attentio - build with:  iscc Attentio.iss
+﻿; Inno Setup script for Attentio - build with:  iscc Attentio.iss
 ; (Inno Setup 6: https://jrsoftware.org/isdl.php)
 ;
 ; Produces installer\Output\AttentioSetup-<version>.exe, a single file you
@@ -59,6 +59,25 @@
   #pragma message "NO .inf IN " + VddFolder + " - building WITHOUT the display driver step."
 #endif
 
+; --- Optional: chain the Visual C++ runtime -------------------------
+; The Zoom SDK, ONNX Runtime and the Rust cdylib are all MSVC-built and
+; link vcruntime140.dll dynamically. Nearly every Windows machine already
+; has it - something else installed it years ago - but on a genuinely
+; clean laptop its absence shows up as the app failing to start at all,
+; which is the worst possible way to find out during a demo.
+;
+; Not bundled by default: it is ~25 MB and most machines do not need it.
+; Drop Microsoft's vc_redist.x64.exe into vendor\ and it gets offered as
+; a checkbox, the same way the display driver is. Without the file the
+; script still compiles and simply leaves the step out.
+#define VcRedist "vendor\vc_redist.x64.exe"
+#if FileExists(AddBackslash(SourcePath) + VcRedist)
+  #define HaveVcRedist
+  #pragma message "Found vc_redist.x64.exe - offering the VC++ runtime step."
+#else
+  #pragma message "No vendor\vc_redist.x64.exe - building WITHOUT the VC++ runtime step."
+#endif
+
 [Setup]
 AppId={{8F3A6C21-4D7B-4E52-9A6E-5B1C0D9E7A42}
 AppName={#AppName}
@@ -92,12 +111,31 @@ SolidCompression=yes
 WizardStyle=modern
 DisableProgramGroupPage=yes
 InfoBeforeFile=BeforeInstall.txt
+; The welcome page is where the tall left-hand image lives, and modern
+; style hides that page unless it is asked for - without this line the
+; artwork below is compiled in and never seen.
+DisableWelcomePage=no
+; Inno takes bitmaps only, so these are generated from
+; AttentioBot\assets\attentio_logo.png rather than referenced from it.
+; The wildcard picks up every size in the folder and Windows chooses the
+; one that matches the display's scaling.
+WizardImageFile=wizard\WizardImage-*.bmp
+WizardSmallImageFile=wizard\WizardSmall-*.bmp
+; The panel is artwork with its own margins, so let it fill the column
+; rather than being letterboxed inside it.
+WizardImageStretch=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"
+#ifdef HaveVcRedist
+; Unchecked by default: installing it over a newer runtime is a no-op but
+; still costs the teacher a few minutes, and most machines have it.
+Name: "vcredist"; Description: "Install the Microsoft Visual C++ runtime (only if Attentio won't start)"; \
+    GroupDescription: "Prerequisites:"; Flags: unchecked
+#endif
 #ifdef HaveVdd
 ; Offered rather than forced: a machine that already has a virtual display
 ; - or a real second monitor - does not need it, and installing a driver
@@ -112,6 +150,11 @@ Name: "vdd"; Description: "Install the virtual display driver (recommended)"; Gr
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; \
     Excludes: "zoom_app.env,*.pdb,attentio_log.txt,attentio_sessions.json,attentio_sessions.json.bak,attentio_app_settings.json,attentio_report_*.html,\captures,\captures\*,\captures_test1,\captures_test1\*,\captures_test2,\captures_test2\*"
 
+#ifdef HaveVcRedist
+[Files]
+Source: "{#VcRedist}"; DestDir: "{tmp}"; Flags: deleteafterinstall; Tasks: vcredist
+#endif
+
 #ifdef HaveVdd
 [Files]
 ; Unpacked to a temp folder, used, then removed - the driver is not part
@@ -125,6 +168,13 @@ Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Run]
+#ifdef HaveVcRedist
+; Before everything else - the driver step and the app both depend on it.
+Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; \
+    StatusMsg: "Installing the Visual C++ runtime..."; \
+    Tasks: vcredist; Flags: waituntilterminated
+#endif
+
 #ifdef HaveVdd
 ; Before Attentio starts, so the display is already there the first time
 ; the Settings screen looks for one. Setup is already elevated, so the
@@ -135,13 +185,11 @@ Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \
     Tasks: vdd; Flags: waituntilterminated runhidden
 #endif
 
-; Open the install folder so the credentials file can be filled in before
-; the first launch - Attentio cannot join a meeting without it.
-Filename: "{win}\explorer.exe"; Parameters: """{app}"""; \
-    Description: "Open the install folder to set up zoom_app.env"; \
+; Attentio now walks the teacher through the Zoom SDK and Gemini keys on
+; its first run, so there is no longer any reason to drop them in a
+; folder and leave them to edit a .env file by hand.
+Filename: "{app}\{#AppExeName}"; Description: "Start {#AppName} and set up the keys"; \
     Flags: postinstall nowait skipifsilent
-Filename: "{app}\{#AppExeName}"; Description: "Start {#AppName}"; \
-    Flags: postinstall nowait skipifsilent unchecked
 
 [UninstallDelete]
 ; Student face screenshots are deleted by the app itself on every close and
